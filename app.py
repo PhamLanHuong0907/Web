@@ -601,6 +601,30 @@ def route_nav(
     }
 
 
+@app.post("/api/poi-enrich")
+def enrich_poi(poi: POIInput):
+    """
+    Lấy đánh giá Google Maps thật (Q_i, rating, reviews) qua SerpAPI (nếu đã cấu hình SERPAPI_KEY)
+    và đếm số điểm trú tránh (shelter_count) từ OpenStreetMap cho 1 POI người dùng vừa thêm.
+    """
+    qi, rating, reviews, rating_src = api_services.fetch_serpapi_qi(
+        name=poi.name,
+        lat=poi.lat,
+        lon=poi.lon,
+        api_key=web_cfg.SERPAPI_KEY,
+        address=poi.address,
+    )
+    shelter_cnt, shelter_src = api_services.fetch_shelter_count_osm(poi.lat, poi.lon, radius_m=200.0)
+    return {
+        "quality_score": round(qi, 3),
+        "gmaps_rating": round(rating, 2),
+        "gmaps_reviews": int(reviews),
+        "rating_source": rating_src,
+        "shelter_count": int(shelter_cnt),
+        "shelter_source": shelter_src,
+    }
+
+
 @app.post("/api/poi-weather")
 def preview_poi_weather(req: PoiWeatherRequest):
     """Lấy ngay dự báo thời tiết theo khung giờ cho danh sách POI (hoặc POI vừa tìm/thêm) trong các ngày du lịch."""
@@ -710,6 +734,18 @@ def create_plan(req: PlanRequest):
         time_limit_sec=max(1.0, min(20.0, float(req.time_limit_sec))),
         random_seed=web_cfg.DEFAULT_SEED,
     )
+
+    # Áp dụng đánh giá Google Maps đã cache hoặc gọi SerpAPI (nếu đã cấu hình SERPAPI_KEY)
+    api_services.apply_cached_ratings_to_pois(pois)
+    if web_cfg.SERPAPI_KEY:
+        for p in pois:
+            if p.gmaps_reviews == 500:
+                qi, rating, reviews, _ = api_services.fetch_serpapi_qi(
+                    p.name, p.lat, p.lon, web_cfg.SERPAPI_KEY, address=p.address
+                )
+                p.quality_score = qi
+                p.gmaps_rating = rating
+                p.gmaps_reviews = reviews
 
     for p in pois:
         p.user_pref_score = prefs.compute_ui(p)

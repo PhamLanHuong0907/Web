@@ -945,8 +945,24 @@ async function runSearchPoi() {
         state.map.setView([item.lat, item.lon], 14);
         box.classList.add("hidden");
         $("inp-search").value = "";
-        showToast(`Đã thêm "${item.name}" (${minD}–${maxD}p) — đang hiển thị dự báo thời tiết!`);
+        showToast(`Đã thêm "${item.name}" (${minD}–${maxD}p) — đang tải đánh giá & dự báo thời tiết!`);
         fetchAndShowPoiWeather([added], `${added.name} (${added.environment}, ${minD}–${maxD}p)`);
+        // Tự động làm giàu dữ liệu đánh giá Google Maps (SerpAPI Q_i) & shelter từ backend
+        fetch("/api/poi-enrich", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(added),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((info) => {
+            if (!info) return;
+            added.quality_score = info.quality_score;
+            added.gmaps_rating = info.gmaps_rating;
+            added.gmaps_reviews = info.gmaps_reviews;
+            added.shelter_count = info.shelter_count;
+            renderPoiList();
+          })
+          .catch(() => {});
       };
       box.appendChild(row);
     });
