@@ -537,14 +537,15 @@ def search_poi(
     except Exception:
         pass
 
-    # Fallback sang Photon (Komoot OSM) có ưu tiên khoảng cách gần (lat, lon)
+    # Fallback 1: Photon (Komoot OSM) kèm User-Agent hợp lệ & ưu tiên khoảng cách gần (lat, lon)
+    ua_headers = {"User-Agent": "SmartTripAI/1.0 (+https://smarttrip-ai-seven.vercel.app)"}
     if not raw:
         try:
             ph_params: Dict[str, Any] = {"q": q_clean, "limit": 8}
             if lat is not None and lon is not None:
                 ph_params["lat"] = round(lat, 4)
                 ph_params["lon"] = round(lon, 4)
-            resp = requests.get("https://photon.komoot.io/api/", params=ph_params, timeout=8)
+            resp = requests.get("https://photon.komoot.io/api/", params=ph_params, headers=ua_headers, timeout=8)
             resp.raise_for_status()
             feats = resp.json().get("features", [])
             for ft in feats:
@@ -570,6 +571,42 @@ def search_poi(
                     "lon": float(coords[0]),
                     "category": props.get("osm_key", ""),
                     "type": props.get("osm_value", ""),
+                })
+        except Exception:
+            pass
+
+    # Fallback 2: ArcGIS World Geocoder (hỗ trợ tìm kiếm tiếng Việt rất tốt)
+    if not raw:
+        try:
+            arc_params: Dict[str, Any] = {
+                "SingleLine": q_clean,
+                "f": "json",
+                "maxLocations": 8,
+                "outFields": "PlaceName,Place_addr,Type",
+            }
+            if in_vn:
+                arc_params["countryCode"] = "VNM"
+            if lat is not None and lon is not None:
+                arc_params["location"] = f"{lon:.4f},{lat:.4f}"
+            resp = requests.get(
+                "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates",
+                params=arc_params,
+                headers=ua_headers,
+                timeout=8,
+            )
+            resp.raise_for_status()
+            for cand in resp.json().get("candidates", []):
+                loc = cand.get("location", {})
+                attrs = cand.get("attributes", {})
+                if "x" not in loc or "y" not in loc:
+                    continue
+                raw.append({
+                    "name": attrs.get("PlaceName") or cand.get("address") or q_clean,
+                    "display_name": attrs.get("Place_addr") or cand.get("address") or q_clean,
+                    "lat": float(loc["y"]),
+                    "lon": float(loc["x"]),
+                    "category": "amenity",
+                    "type": (attrs.get("Type") or "").lower(),
                 })
         except Exception:
             pass
