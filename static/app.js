@@ -20,6 +20,7 @@ const state = {
   gpsLat: null,
   gpsLon: null,
   lastSyncedGps: null,
+  hasCenteredOnGps: false,
   mapPickTarget: null, // null | "gps" | "start_depot" | "end_depot"
   autoSyncTimer: null,
   // Leaflet layers
@@ -674,6 +675,7 @@ function setGpsPosition(lat, lon, sourceLabel = "GPS") {
   $("gps-latlon").textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)} (${sourceLabel})`;
   $("gps-dot").className = "dot dot-on";
   $("gps-status-text").textContent = "GPS: Đã định vị";
+  $("btn-recenter-gps").classList.remove("hidden");
 
   if (!state.gpsMarker) {
     state.gpsMarker = L.marker([lat, lon], {
@@ -728,7 +730,11 @@ function toggleLiveGps() {
       const lon = pos.coords.longitude;
       setGpsPosition(lat, lon, "GPS thực");
       $("btn-gps-toggle").textContent = "⏹ Tắt theo dõi GPS trực tiếp";
-      state.map.panTo([lat, lon]);
+      // Chỉ tự đưa bản đồ về GPS duy nhất 1 lần đầu tiên; không ép panTo lặp lại để người dùng kéo bản đồ tự do!
+      if (!state.hasCenteredOnGps) {
+        state.hasCenteredOnGps = true;
+        state.map.panTo([lat, lon]);
+      }
 
       // Nếu đang bật tự động cập nhật & di chuyển > 300m, tự gọi PA5 đồng bộ thời tiết + lịch trình
       if ($("chk-auto-sync").checked && state.solution) {
@@ -1154,6 +1160,11 @@ function bindEvents() {
 
   $("btn-gps-quick").addEventListener("click", toggleLiveGps);
   $("btn-gps-toggle").addEventListener("click", toggleLiveGps);
+  $("btn-recenter-gps").addEventListener("click", () => {
+    if (state.gpsLat !== null && state.gpsLon !== null) {
+      state.map.setView([state.gpsLat, state.gpsLon], 15);
+    }
+  });
   $("btn-gps-pick").addEventListener("click", () =>
     setMapPickMode(state.mapPickTarget === "gps" ? null : "gps")
   );
