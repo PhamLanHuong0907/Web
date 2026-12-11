@@ -1,0 +1,892 @@
+"""
+app.py
+Backend FastAPI cho ứng dụng Web Lập lịch Du lịch Thông minh (PA3 + PA5 + GPS Dynamic Update).
+Tái sử dụng trực tiếp lõi tối ưu của Đồ án II tại thư mục `../Test method/`:
+  - PA3 (`algo_alns.py`): ALNS + Adaptive Local Search (lập lịch ban đầu tối ưu đa mục tiêu & thời tiết).
+  - PA5 (`algo_dynamic_als.py`): Warm-Start Dynamic ALS (cập nhật động theo vị trí GPS & biến động thời tiết).
+"""
+
+from __future__ import annotations
+
+import copy
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+# Ưu tiên thư mục `Web/core` độc lập (để deploy Vercel/GitHub riêng), fallback `../Test method`
+WEB_DIR = Path(__file__).resolve().parent
+CORE_DIR = (WEB_DIR / "core") if (WEB_DIR / "core").is_dir() else (WEB_DIR.parent / "Test method")
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+
+import config as web_cfg
+import api_services
+import algo_alns
+import algo_dynamic_als
+from models import (
+    DEFAULT_CATEGORIES,
+    POI,
+    ProblemInstance,
+    Solution,
+    TripConfig,
+    UserPreferences,
+    WeatherModel,
+    min_to_hhmm,
+)
+from timing_solver import compute_reference_values
+
+
+app = FastAPI(
+    title="SmartTrip AI — Lập lịch Du lịch Thông minh (PA3 + PA5 + GPS)",
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+STATIC_DIR = WEB_DIR / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+# Lưu phiên làm việc hiện tại để PA5 (Dynamic ALS) có thể Warm-Start ngay từ lịch trình PA3
+SESSION_STATE: Dict[str, Any] = {
+    "instance": None,
+    "base_solution": None,
+    "active_solution": None,
+    "end_depot": None,
+    "weather_source": "",
+    "routing_source": "",
+}
+
+
+# =============================================================================
+# PYDANTIC SCHEMAS
+# =============================================================================
+class POIInput(BaseModel):
+    id: int = 0
+    name: str
+    lat: float
+    lon: float
+    open_time: float = 480.0
+    close_time: float = 1080.0
+    min_duration: float = 45.0
+    max_duration: float = 120.0
+    environment: str = "Outdoor"
+    categories: List[str] = Field(default_factory=lambda: ["Cảnh quan / Check-in"])
+    visibility_dependent: int = 0
+    quality_score: float = 0.8
+    gmaps_rating: float = 4.4
+    gmaps_reviews: int = 1000
+    shelter_count: int = 2
+    address: str = ""
+
+
+class PlanRequest(BaseModel):
+    depot: POIInput
+    end_depot: Optional[POIInput] = None
+    pois: List[POIInput]
+    start_date: str
+    end_date: str
+    day_start_hour: float = 8.0
+    day_end_hour: float = 20.0
+    category_scores: Dict[str, float] = Field(default_factory=dict)
+    env_scores: Dict[str, float] = Field(default_factory=lambda: {"Outdoor": 8.0, "Indoor": 7.0, "Mixed": 7.5})
+    lambda_1: float = 0.50
+    lambda_2: float = 0.30
+    lambda_3: float = 0.20
+    time_limit_sec: float = web_cfg.DEFAULT_TIME_LIMIT_SEC
+    allow_delayed_start: bool = True
+    strict_close: bool = True
+
+
+class PoiWeatherRequest(BaseModel):
+    pois: List[POIInput]
+    start_date: str
+    end_date: str
+    day_start_hour: float = 8.0
+    day_end_hour: float = 20.0
+
+
+class DynamicUpdateRequest(BaseModel):
+    gps_lat: Optional[float] = None
+    gps_lon: Optional[float] = None
+    auto_trigger: bool = False  # True nếu gọi từ bộ hẹn giờ tự động (chỉ tái tối ưu khi thời tiết/vị trí đổi)
+    time_limit_sec: float = 2.0
+
+
+def _fetch_live_weather_owm_or_openmeteo(lat: float, lon: float) -> Dict[str, Any]:
+    """
+    Lấy thời tiết THỜI GIAN THỰC tại tọa độ (lat, lon):
+      1. Ưu tiên OpenWeatherMap Current Weather API nếu đã cấu hình OWM_API_KEY trong Web/config.py.
+      2. Tự động fallback sang Open-Meteo Live Current Weather (miễn phí, dữ liệu thật) nếu chưa có OWM key.
+    """
+    owm_key = web_cfg.OWM_API_KEY
+    if owm_key:
+        try:
+            resp = requests.get(
+                "https://api.openweathermap.org/data/2.5/weather",
+                params={
+                    "lat": round(lat, 5),
+                    "lon": round(lon, 5),
+                    "appid": owm_key,
+                    "units": "metric",
+                    "lang": "vi",
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+            d = resp.json()
+            main_obj = d.get("main", {})
+            wind_obj = d.get("wind", {})
+            rain_obj = d.get("rain", {})
+            w_arr = d.get("weather", [{}])
+            rain_1h = float(rain_obj.get("1h", rain_obj.get("3h", 0.0) / 3.0)) if rain_obj else 0.0
+            return {
+                "temp_c": float(main_obj.get("temp", 27.0)),
+                "feels_like_c": float(main_obj.get("feels_like", main_obj.get("temp", 27.0))),
+                "humidity": float(main_obj.get("humidity", 70.0)),
+                "rain_mm_h": round(rain_1h, 2),
+                "wind_ms": float(wind_obj.get("speed", 3.0)),
+                "visibility_m": float(d.get("visibility", 10000.0)),
+                "weather_main": w_arr[0].get("main", "Clear"),
+                "weather_desc": w_arr[0].get("description", "Ổn định"),
+                "source": "OpenWeatherMap (Live)",
+                "fetched_at": datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
+            }
+        except Exception:
+            pass
+
+    # Fallback: Open-Meteo Live Current Weather (dữ liệu thật thời gian thực, không cần API key)
+    try:
+        resp = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": round(lat, 5),
+                "longitude": round(lon, 5),
+                "current": "temperature_2m,apparent_temperature,relative_humidity_2m,rain,wind_speed_10m,cloud_cover",
+                "wind_speed_unit": "ms",
+                "timezone": "Asia/Ho_Chi_Minh",
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        cur = resp.json().get("current", {})
+        rain_v = float(cur.get("rain") or 0.0)
+        temp_v = float(cur.get("temperature_2m") or 27.0)
+        feels_v = float(cur.get("apparent_temperature") or temp_v)
+        wind_v = float(cur.get("wind_speed_10m") or 3.0)
+        hum_v = float(cur.get("relative_humidity_2m") or 70.0)
+        w_main = "Rain" if rain_v > 0.2 else "Clear"
+        w_desc = "Có mưa" if rain_v > 0.2 else "Trời quang / ít mây"
+        return {
+            "temp_c": round(temp_v, 1),
+            "feels_like_c": round(feels_v, 1),
+            "humidity": round(hum_v, 0),
+            "rain_mm_h": round(rain_v, 2),
+            "wind_ms": round(wind_v, 1),
+            "visibility_m": 10000.0,
+            "weather_main": w_main,
+            "weather_desc": w_desc,
+            "source": "Open-Meteo (Live — chưa có OWM Key)",
+            "fetched_at": datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
+        }
+    except Exception:
+        return {
+            "temp_c": 27.0,
+            "feels_like_c": 28.0,
+            "humidity": 70.0,
+            "rain_mm_h": 0.0,
+            "wind_ms": 3.0,
+            "visibility_m": 10000.0,
+            "weather_main": "Clear",
+            "weather_desc": "Ngoại tuyến (mặc định ổn định)",
+            "source": "Offline Fallback",
+            "fetched_at": datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
+        }
+
+
+def _classify_live_weather(live: Dict[str, Any]) -> Tuple[str, bool]:
+    """Phân loại tình huống thời tiết thực tế & xác định có bất lợi cho hoạt động ngoài trời không."""
+    rain = float(live.get("rain_mm_h", 0.0))
+    feels = float(live.get("feels_like_c", 27.0))
+    wind = float(live.get("wind_ms", 3.0))
+    vis = float(live.get("visibility_m", 10000.0))
+
+    if rain >= 10.0:
+        return "Mưa dông lớn (mưa + gió + sương mù)", True
+    if rain >= 2.0:
+        return f"Mưa thực tế ({rain:.1f} mm/h)", True
+    if feels >= 38.0:
+        return "Nắng nóng cực đoan", True
+    if wind >= 11.0 or vis < 1000.0:
+        return "Gió mạnh & Sương mù (tầm nhìn kém)", True
+    return "Trời quang nắng đẹp (ổn định)", False
+
+
+# =============================================================================
+# HELPERS CHUYỂN ĐỔI DỮ LIỆU
+# =============================================================================
+def _poi_to_dict(p: POI) -> Dict[str, Any]:
+    return {
+        "id": p.id,
+        "name": p.name,
+        "lat": p.lat,
+        "lon": p.lon,
+        "open_time": p.open_time,
+        "close_time": p.close_time,
+        "min_duration": p.min_duration,
+        "max_duration": p.max_duration,
+        "environment": p.environment,
+        "categories": list(p.categories),
+        "visibility_dependent": p.visibility_dependent,
+        "quality_score": round(p.quality_score, 3),
+        "gmaps_rating": p.gmaps_rating,
+        "gmaps_reviews": p.gmaps_reviews,
+        "shelter_count": p.shelter_count,
+        "address": p.address,
+    }
+
+
+def _dict_to_poi(d: POIInput, pid: int) -> POI:
+    return POI(
+        id=pid,
+        name=d.name.strip() or f"POI {pid}",
+        lat=float(d.lat),
+        lon=float(d.lon),
+        open_time=float(d.open_time),
+        close_time=float(d.close_time),
+        min_duration=float(d.min_duration),
+        max_duration=float(d.max_duration),
+        environment=d.environment if d.environment in ("Outdoor", "Indoor", "Mixed") else "Outdoor",
+        categories=list(d.categories) if d.categories else ["Cảnh quan / Check-in"],
+        visibility_dependent=int(d.visibility_dependent),
+        quality_score=float(d.quality_score),
+        gmaps_rating=float(d.gmaps_rating),
+        gmaps_reviews=int(d.gmaps_reviews),
+        shelter_count=int(d.shelter_count),
+        address=d.address,
+    )
+
+
+def _build_hourly_weather_forecast(inst: ProblemInstance) -> List[Dict[str, Any]]:
+    """
+    Tổng hợp dự báo thời tiết theo khung giờ cho từng khu vực địa lý (gom lưới ~3km)
+    trên từng ngày của chuyến đi.
+    """
+    wm = inst.weather_model
+    cfg = inst.config
+    trip_dates = cfg.trip_dates()
+
+    # Gom POI theo khu vực (lưới ~3km = 0.03 độ)
+    zones: Dict[Tuple[float, float], List[POI]] = {}
+    for p in inst.pois:
+        zk = (round(p.lat / 0.03) * 0.03, round(p.lon / 0.03) * 0.03)
+        zones.setdefault(zk, []).append(p)
+
+    # Tạo POI đại diện Outdoor để đo mức độ phù hợp thời tiết W_outdoor cho từng khung giờ
+    probe_outdoor = POI(id=-1, name="Probe", lat=0.0, lon=0.0, environment="Outdoor", shelter_count=1)
+    days_forecast: List[Dict[str, Any]] = []
+
+    for k in range(cfg.num_days):
+        areas_out = []
+        for idx_z, ((zlat, zlon), z_pois) in enumerate(zones.items(), start=1):
+            rep = z_pois[0]
+            recs = wm.records_by_poi_day.get((rep.id, k), [])
+            # Lọc các mốc giờ nằm trong khoảng [day_start_min - 60, day_end_min + 60]
+            slots = []
+            for r in sorted(recs, key=lambda x: x.timestamp_min):
+                if r.timestamp_min < cfg.day_start_min - 60.0 or r.timestamp_min > cfg.day_end_min + 60.0:
+                    continue
+                w_out, _ = wm.compute_suitability(probe_outdoor, r)
+                slots.append({
+                    "time_str": min_to_hhmm(r.timestamp_min),
+                    "timestamp_min": r.timestamp_min,
+                    "temp_c": round(r.temp_c, 1) if r.temp_c is not None else None,
+                    "feels_like_c": round(r.feels_like_c, 1) if r.feels_like_c is not None else None,
+                    "humidity": round(r.humidity, 0) if r.humidity is not None else None,
+                    "rain_mm_h": round(r.rain_mm_h, 1) if r.rain_mm_h is not None else 0.0,
+                    "wind_ms": round(r.wind_speed, 1) if r.wind_speed is not None else None,
+                    "weather_main": r.weather_main,
+                    "weather_desc": r.weather_desc or r.weather_main,
+                    "w_outdoor": round(w_out, 2),
+                    "source": r.source,
+                })
+
+            poi_names = [p.name for p in z_pois]
+            area_title = (
+                poi_names[0]
+                if len(poi_names) == 1
+                else f"Khu vực {poi_names[0]} (+{len(poi_names) - 1} điểm)"
+            )
+            areas_out.append({
+                "area_id": idx_z,
+                "area_name": area_title,
+                "lat": round(zlat, 4),
+                "lon": round(zlon, 4),
+                "pois": poi_names,
+                "slots": slots,
+            })
+
+        days_forecast.append({
+            "day_idx": k,
+            "day_number": k + 1,
+            "day_date": trip_dates[k].strftime("%d/%m/%Y"),
+            "areas": areas_out,
+        })
+
+    return days_forecast
+
+
+def _serialize_solution(
+    inst: ProblemInstance,
+    sol: Solution,
+    weather_source: str,
+    routing_source: str,
+    locked_poi_ids: Optional[set] = None,
+    gps_info: Optional[Dict[str, Any]] = None,
+    diff_info: Optional[Dict[str, Any]] = None,
+    end_depot: Optional[POI] = None,
+) -> Dict[str, Any]:
+    locked_poi_ids = locked_poi_ids or set()
+    ret_depot = end_depot if end_depot is not None else inst.depot
+    days_out: List[Dict[str, Any]] = []
+
+    for ds in sol.days:
+        visits_out = []
+        waypoints: List[Tuple[float, float]] = [(inst.depot.lat, inst.depot.lon)]
+        for v in ds.visits:
+            poi = inst.poi_map.get(v.poi_id)
+            lat = poi.lat if poi else inst.depot.lat
+            lon = poi.lon if poi else inst.depot.lon
+            waypoints.append((lat, lon))
+            visits_out.append({
+                "poi_id": v.poi_id,
+                "poi_name": v.poi_name,
+                "environment": v.environment,
+                "lat": lat,
+                "lon": lon,
+                "arrival_min": round(v.arrival_time, 1),
+                "arrival_str": min_to_hhmm(v.arrival_time),
+                "wait_min": round(v.wait_time, 1),
+                "start_min": round(v.start_time, 1),
+                "start_str": min_to_hhmm(v.start_time),
+                "duration_min": round(v.duration, 1),
+                "depart_min": round(v.depart_time, 1),
+                "depart_str": min_to_hhmm(v.depart_time),
+                "avg_weather": round(v.avg_weather, 3),
+                "experience": round(v.experience, 2),
+                "travel_dist_km": round(v.travel_dist_from_prev, 2),
+                "travel_time_min": round(v.travel_time_from_prev, 1),
+                "locked": v.poi_id in locked_poi_ids,
+            })
+
+        road_coords: List[List[float]] = []
+        ret_dist_km = ds.return_dist
+        ret_time_min = ds.return_time
+        ret_time_str = min_to_hhmm(ds.return_depot_time)
+        if ds.visits:
+            waypoints.append((ret_depot.lat, ret_depot.lon))
+            if end_depot is not None:
+                last_v = ds.visits[-1]
+                last_p = inst.poi_map.get(last_v.poi_id)
+                if last_p:
+                    ret_dist_km = api_services.haversine_km(last_p.lat, last_p.lon, ret_depot.lat, ret_depot.lon) * 1.25
+                    ret_time_min = max(5.0, (ret_dist_km / 28.0) * 60.0)
+                    ret_time_str = min_to_hhmm(last_v.depart_time + ret_time_min)
+            try:
+                poly = api_services.fetch_full_day_road_geometry(waypoints)
+                road_coords = [[round(pt[0], 6), round(pt[1], 6)] for pt in poly]
+            except Exception:
+                road_coords = [[round(pt[0], 6), round(pt[1], 6)] for pt in waypoints]
+
+        days_out.append({
+            "day_idx": ds.day_idx,
+            "day_number": ds.day_idx + 1,
+            "day_date": ds.day_date.strftime("%d/%m/%Y"),
+            "depart_str": min_to_hhmm(ds.depart_depot_time),
+            "return_str": ret_time_str,
+            "return_dist_km": round(ret_dist_km, 2),
+            "return_time_min": round(ret_time_min, 1),
+            "z1": round(ds.z1, 2),
+            "z2": round(ds.z2, 2),
+            "z3": round(ds.z3, 1),
+            "visits": visits_out,
+            "road_coords": road_coords,
+        })
+
+    visited_ids = {v.poi_id for d in sol.days for v in d.visits}
+    unvisited_pois = [
+        {"id": p.id, "name": p.name, "environment": p.environment, "lat": p.lat, "lon": p.lon}
+        for p in inst.pois
+        if p.id not in visited_ids
+    ]
+
+    return {
+        "algo_name": sol.algo_name,
+        "feasible": sol.feasible,
+        "summary": {
+            "z1": round(sol.z1, 2),
+            "z2": round(sol.z2, 2),
+            "z3": round(sol.z3, 1),
+            "f_score": round(sol.f_score, 4),
+            "avg_weather": round(sol.avg_weather, 3),
+            "visited_count": sol.visited_count,
+            "total_pois": len(inst.pois),
+            "runtime_sec": round(sol.runtime_sec, 2),
+            "notes": sol.notes,
+        },
+        "depot": _poi_to_dict(inst.depot),
+        "end_depot": _poi_to_dict(ret_depot),
+        "days": days_out,
+        "unvisited_pois": unvisited_pois,
+        "weather_source": weather_source,
+        "routing_source": routing_source,
+        "weather_forecast": _build_hourly_weather_forecast(inst),
+        "gps_info": gps_info,
+        "diff_info": diff_info,
+    }
+
+
+# =============================================================================
+# ENDPOINTS
+# =============================================================================
+@app.get("/")
+def serve_home():
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/api/presets")
+def get_presets():
+    h_depot, h_pois = api_services.get_default_hanoi_dataset()
+    d_depot, d_pois = api_services.get_danang_quangnam_30_dataset()
+    today = date.today()
+    return {
+        "categories": DEFAULT_CATEGORIES,
+        "weather_events": algo_dynamic_als.DYNAMIC_WEATHER_PRESETS,
+        "default_start_date": today.isoformat(),
+        "default_end_date": (today + timedelta(days=2)).isoformat(),
+        "presets": {
+            "hanoi": {
+                "label": "Hà Nội (14 điểm nổi bật)",
+                "depot": _poi_to_dict(h_depot),
+                "pois": [_poi_to_dict(p) for p in h_pois],
+            },
+            "danang": {
+                "label": "Đà Nẵng – Hội An (30 điểm)",
+                "depot": _poi_to_dict(d_depot),
+                "pois": [_poi_to_dict(p) for p in d_pois],
+            },
+        },
+    }
+
+
+@app.get("/api/search-poi")
+def search_poi(q: str = Query(..., min_length=2)):
+    q_clean = q.strip()
+    raw = api_services.search_osm_places(q_clean, limit=8)
+
+    # Fallback sang Photon (Komoot OpenStreetMap Geocoder) nếu Nominatim bị giới hạn/không trả kết quả
+    if not raw:
+        try:
+            resp = requests.get(
+                "https://photon.komoot.io/api/",
+                params={"q": q_clean, "limit": 8},
+                timeout=8,
+            )
+            resp.raise_for_status()
+            feats = resp.json().get("features", [])
+            for ft in feats:
+                props = ft.get("properties", {})
+                coords = ft.get("geometry", {}).get("coordinates", [])
+                if len(coords) < 2:
+                    continue
+                name = props.get("name") or props.get("street") or q_clean
+                addr_parts = [
+                    props.get("name"),
+                    props.get("street"),
+                    props.get("district"),
+                    props.get("city"),
+                    props.get("state"),
+                    props.get("country"),
+                ]
+                raw.append({
+                    "name": name,
+                    "display_name": ", ".join([str(x) for x in addr_parts if x]),
+                    "lat": float(coords[1]),
+                    "lon": float(coords[0]),
+                    "category": props.get("osm_key", ""),
+                    "type": props.get("osm_value", ""),
+                })
+        except Exception:
+            pass
+
+    results = []
+    for item in raw:
+        env, cats, vis_dep = api_services.infer_poi_defaults_from_osm(
+            item.get("category", item.get("osm_class", "")),
+            item.get("type", item.get("osm_type", "")),
+        )
+        results.append({
+            "name": item.get("name", q_clean),
+            "lat": float(item["lat"]),
+            "lon": float(item["lon"]),
+            "address": item.get("display_name", ""),
+            "environment": env,
+            "categories": cats,
+            "visibility_dependent": vis_dep,
+            "open_time": 480.0,
+            "close_time": 1080.0,
+            "min_duration": 45.0,
+            "max_duration": 120.0,
+            "quality_score": 0.80,
+            "gmaps_rating": 4.4,
+            "gmaps_reviews": 500,
+            "shelter_count": 2,
+        })
+    return {"results": results}
+
+
+@app.get("/api/route-nav")
+def route_nav(
+    from_lat: float = Query(...),
+    from_lon: float = Query(...),
+    to_lat: float = Query(...),
+    to_lon: float = Query(...),
+):
+    """Lấy tuyến dẫn đường thực tế (OSRM) từ vị trí GPS hiện tại tới điểm POI tiếp theo."""
+    try:
+        url = (
+            f"https://router.project-osrm.org/route/v1/driving/"
+            f"{from_lon:.6f},{from_lat:.6f};{to_lon:.6f},{to_lat:.6f}"
+        )
+        resp = requests.get(
+            url,
+            params={"overview": "full", "geometries": "geojson", "steps": "false"},
+            timeout=8,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        routes = data.get("routes", [])
+        if routes:
+            rt = routes[0]
+            coords = [[round(c[1], 6), round(c[0], 6)] for c in rt["geometry"]["coordinates"]]
+            return {
+                "coords": coords,
+                "distance_km": round(rt["distance"] / 1000.0, 2),
+                "duration_min": round(rt["duration"] / 60.0, 1),
+                "source": "OSRM",
+            }
+    except Exception:
+        pass
+
+    dist_km = api_services.haversine_km(from_lat, from_lon, to_lat, to_lon) * 1.25
+    return {
+        "coords": [[from_lat, from_lon], [to_lat, to_lon]],
+        "distance_km": round(dist_km, 2),
+        "duration_min": round(max(2.0, (dist_km / 28.0) * 60.0), 1),
+        "source": "Haversine",
+    }
+
+
+@app.post("/api/poi-weather")
+def preview_poi_weather(req: PoiWeatherRequest):
+    """Lấy ngay dự báo thời tiết theo khung giờ cho danh sách POI (hoặc POI vừa tìm/thêm) trong các ngày du lịch."""
+    if not req.pois:
+        return {"weather_forecast": [], "weather_source": ""}
+
+    today = date.today()
+    try:
+        s_date = max(today, date.fromisoformat(req.start_date))
+        e_date = max(s_date, date.fromisoformat(req.end_date))
+    except ValueError:
+        s_date = today
+        e_date = today + timedelta(days=2)
+    if (e_date - s_date).days > 14:
+        e_date = s_date + timedelta(days=14)
+
+    pois = [_dict_to_poi(p, idx) for idx, p in enumerate(req.pois, start=1)]
+    cfg = TripConfig(
+        start_date=s_date,
+        end_date=e_date,
+        day_start_min=float(req.day_start_hour) * 60.0,
+        day_end_min=float(req.day_end_hour) * 60.0,
+        dt=web_cfg.DEFAULT_DT_MIN,
+    )
+    weather_recs, weather_src = api_services.fetch_weather_for_pois(pois, cfg, web_cfg.OWM_API_KEY)
+    wm = WeatherModel(pois, cfg, weather_recs)
+    dummy_inst = ProblemInstance(
+        depot=pois[0],
+        pois=pois,
+        dist_matrix=None,
+        time_matrix=None,
+        weather_model=wm,
+        config=cfg,
+        preferences=UserPreferences(),
+    )
+    return {
+        "weather_forecast": _build_hourly_weather_forecast(dummy_inst),
+        "weather_source": weather_src,
+    }
+
+
+@app.post("/api/plan")
+def create_plan(req: PlanRequest):
+    if not req.pois:
+        raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất 1 địa điểm tham quan (POI).")
+
+    try:
+        s_date = date.fromisoformat(req.start_date)
+        e_date = date.fromisoformat(req.end_date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Định dạng ngày không hợp lệ (YYYY-MM-DD).")
+
+    today = date.today()
+    now_dt = datetime.now()
+    real_now_min = now_dt.hour * 60.0 + now_dt.minute
+
+    # Không cho phép lập lịch trình cho ngày trong quá khứ
+    if s_date < today:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Không thể lập lịch trình cho ngày trong quá khứ ({s_date.strftime('%d/%m/%Y')} < hôm nay {today.strftime('%d/%m/%Y')}).",
+        )
+
+    if e_date < s_date:
+        e_date = s_date
+    if (e_date - s_date).days > 14:
+        e_date = s_date + timedelta(days=14)
+
+    day_start_min = float(req.day_start_hour) * 60.0
+    day_end_min = float(req.day_end_hour) * 60.0
+    if day_end_min <= day_start_min + 30.0:
+        raise HTTPException(status_code=400, detail="Giờ kết thúc phải lớn hơn giờ bắt đầu ít nhất 30 phút.")
+
+    # Nếu bắt đầu từ hôm nay và hiện tại đã quá giờ kết thúc của chuyến 1 ngày -> báo lỗi rõ ràng
+    if s_date == today and e_date == today and real_now_min >= day_end_min - 20.0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Hiện tại ({min_to_hhmm(real_now_min)}) đã gần hết khung giờ kết thúc ({min_to_hhmm(day_end_min)}). Vui lòng chọn từ ngày mai hoặc tăng giờ kết thúc.",
+        )
+
+    depot = _dict_to_poi(req.depot, 0)
+    end_depot = _dict_to_poi(req.end_depot, 0) if req.end_depot is not None else None
+    pois = [_dict_to_poi(p, idx) for idx, p in enumerate(req.pois, start=1)]
+
+    prefs = UserPreferences(
+        category_scores=req.category_scores or UserPreferences().category_scores,
+        env_scores=req.env_scores or {"Outdoor": 8.0, "Indoor": 7.0, "Mixed": 7.5},
+    )
+
+    # Nếu chỉ đi 1 ngày hôm nay, nâng trực tiếp day_start_min lên >= giờ hiện tại
+    eff_day_start = day_start_min
+    if s_date == today and e_date == today and real_now_min > day_start_min:
+        eff_day_start = min(day_end_min - 20.0, float(((int(real_now_min) + 4) // 5) * 5))
+
+    cfg = TripConfig(
+        start_date=s_date,
+        end_date=e_date,
+        day_start_min=eff_day_start,
+        day_end_min=day_end_min,
+        dt=web_cfg.DEFAULT_DT_MIN,
+        strict_close=req.strict_close,
+        allow_delayed_start=req.allow_delayed_start,
+        lambda_1=max(0.0, float(req.lambda_1)),
+        lambda_2=max(0.0, float(req.lambda_2)),
+        lambda_3=max(0.0, float(req.lambda_3)),
+        ref_mode="auto_nadir",
+        time_limit_sec=max(1.0, min(20.0, float(req.time_limit_sec))),
+        random_seed=web_cfg.DEFAULT_SEED,
+    )
+
+    for p in pois:
+        p.user_pref_score = prefs.compute_ui(p)
+        p.base_score = cfg.p_max * (cfg.lambda_u * p.user_pref_score + cfg.lambda_q * p.quality_score)
+
+    nodes = [depot] + pois
+    dist_mat, time_mat, routing_src = api_services.fetch_distance_time_matrix(nodes)
+    weather_recs, weather_src = api_services.fetch_weather_for_pois(pois, cfg, web_cfg.OWM_API_KEY)
+    wm = WeatherModel(pois, cfg, weather_recs)
+
+    inst = ProblemInstance(
+        depot=depot,
+        pois=pois,
+        dist_matrix=dist_mat,
+        time_matrix=time_mat,
+        weather_model=wm,
+        config=cfg,
+        preferences=prefs,
+    )
+    z1_r, z2_r, z3_r = compute_reference_values(inst)
+    # Đảm bảo khi GPS/Khách sạn ở ngoại thành xa trung tâm, chi phí chặng đầu không chặn mất việc chèn POI
+    avg_depot_rt = float(sum(dist_mat[0, i] + dist_mat[i, 0] for i in range(1, len(nodes))) / max(1, len(pois)))
+    min_safe_z2_ref = max(z2_r, avg_depot_rt * cfg.num_days * 3.0, 40.0)
+    if min_safe_z2_ref > z2_r:
+        inst.config.z2_ref = round(min_safe_z2_ref, 2)
+        inst.config.ref_mode = "manual"
+
+    # Chạy Phương án 3 (ALNS + Adaptive Local Search)
+    sol = algo_alns.solve(inst, time_limit=cfg.time_limit_sec)
+
+    # Nếu là chuyến nhiều ngày bắt đầu từ HÔM NAY và giờ thực tế đã qua day_start_min:
+    # Đảm bảo Ngày 1 KHÔNG có điểm nào xếp trước thời điểm hiện tại (real_now_min)
+    if s_date == today and cfg.num_days > 1 and real_now_min > day_start_min:
+        start_from_now = float(((int(real_now_min) + 4) // 5) * 5)
+        has_past_visit = any(v.start_time < start_from_now - 1e-6 for v in sol.days[0].visits)
+        if has_past_visit:
+            # Gỡ các điểm quá khứ ở Ngày 1 và tái tối ưu nhanh từ start_from_now (Ngày 2..K giữ nguyên 08:00)
+            from timing_solver import solve_day_timing
+            sol_clean = copy.deepcopy(sol)
+            sol_clean.days[0] = solve_day_timing(
+                inst, day_idx=0, route_ids=[], resume_node=0, resume_time=start_from_now, weather_align=False
+            )
+            sol = algo_dynamic_als.solve(
+                instance=inst,
+                base_solution=sol_clean,
+                current_day_idx=0,
+                current_time_min=start_from_now,
+                simulate_storm=False,
+                time_limit=min(1.5, cfg.time_limit_sec * 0.5),
+            )
+            sol.algo_name = "PA3: ALNS + ALS"
+
+    SESSION_STATE["instance"] = inst
+    SESSION_STATE["base_solution"] = copy.deepcopy(sol)
+    SESSION_STATE["active_solution"] = copy.deepcopy(sol)
+    SESSION_STATE["end_depot"] = end_depot
+    SESSION_STATE["weather_source"] = weather_src
+    SESSION_STATE["routing_source"] = routing_src
+
+    return _serialize_solution(inst, sol, weather_src, routing_src, end_depot=end_depot)
+
+
+@app.post("/api/dynamic-update")
+def dynamic_update(req: DynamicUpdateRequest):
+    inst: Optional[ProblemInstance] = SESSION_STATE.get("instance")
+    base_sol: Optional[Solution] = SESSION_STATE.get("active_solution") or SESSION_STATE.get("base_solution")
+    if inst is None or base_sol is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Chưa có lịch trình nền. Vui lòng tạo lịch trình (PA3) trước khi cập nhật động (PA5).",
+        )
+
+    # 1. Tự động xác định Ngày & Giờ thực tế từ đồng hồ hệ thống (không nhập tay)
+    now_dt = datetime.now()
+    delta_days = (now_dt.date() - inst.config.start_date).days
+    cur_day_idx = max(0, min(inst.config.num_days - 1, delta_days))
+    real_now_min = now_dt.hour * 60.0 + now_dt.minute
+    cur_time = max(inst.config.day_start_min, min(inst.config.day_end_min - 15.0, real_now_min))
+
+    # 2. Xác định tọa độ lấy thời tiết live (ưu tiên GPS người dùng, fallback về Depot)
+    q_lat = float(req.gps_lat) if req.gps_lat is not None else inst.depot.lat
+    q_lon = float(req.gps_lon) if req.gps_lon is not None else inst.depot.lon
+
+    gps_info: Optional[Dict[str, Any]] = None
+    if req.gps_lat is not None and req.gps_lon is not None:
+        nearest_poi = None
+        nearest_dist_km = 1e9
+        for p in inst.pois:
+            d_km = api_services.haversine_km(q_lat, q_lon, p.lat, p.lon)
+            if d_km < nearest_dist_km:
+                nearest_dist_km = d_km
+                nearest_poi = p
+
+        auto_matched = None
+        if nearest_poi is not None and nearest_dist_km <= 0.35:
+            auto_matched = nearest_poi.name
+            for v in base_sol.days[cur_day_idx].visits:
+                if v.poi_id == nearest_poi.id and cur_time < v.start_time:
+                    cur_time = v.start_time
+
+        gps_info = {
+            "lat": round(q_lat, 6),
+            "lon": round(q_lon, 6),
+            "nearest_poi": nearest_poi.name if nearest_poi else None,
+            "nearest_dist_m": round(nearest_dist_km * 1000.0, 0) if nearest_poi else None,
+            "arrived_at_poi": auto_matched,
+            "effective_time_str": min_to_hhmm(cur_time),
+        }
+
+    # 3. Lấy dữ liệu thời tiết THỜI GIAN THỰC từ OpenWeatherMap (hoặc Open-Meteo Live fallback)
+    live_weather = _fetch_live_weather_owm_or_openmeteo(q_lat, q_lon)
+    event_label, is_adverse = _classify_live_weather(live_weather)
+
+    # Làm mới cả dự báo thời tiết cho toàn bộ POI từ OWM nếu có API key
+    if web_cfg.OWM_API_KEY:
+        try:
+            fresh_recs, fresh_src = api_services.fetch_weather_for_pois(inst.pois, inst.config, web_cfg.OWM_API_KEY)
+            inst.weather_model = WeatherModel(inst.pois, inst.config, fresh_recs)
+            SESSION_STATE["weather_source"] = fresh_src
+        except Exception:
+            pass
+
+    # 4. Chạy Phương án 5 (Warm-Start Dynamic ALS) với thời điểm & thời tiết thực tế vừa tải
+    dyn_sol = algo_dynamic_als.solve(
+        instance=inst,
+        base_solution=base_sol,
+        current_day_idx=cur_day_idx,
+        current_time_min=cur_time,
+        simulate_storm=True,
+        event_day_idx=cur_day_idx,
+        event_start_min=cur_time,
+        event_end_min=inst.config.day_end_min,
+        event_type=event_label,
+        storm_rain_mm_h=float(live_weather["rain_mm_h"]),
+        event_feels_c=float(live_weather["feels_like_c"]),
+        event_wind_ms=float(live_weather["wind_ms"]),
+        time_limit=max(0.8, min(5.0, float(req.time_limit_sec))),
+    )
+
+    locked_ids = set()
+    for k in range(cur_day_idx):
+        for v in base_sol.days[k].visits:
+            locked_ids.add(v.poi_id)
+    for v in base_sol.days[cur_day_idx].visits:
+        if v.start_time <= cur_time + 1e-6:
+            locked_ids.add(v.poi_id)
+
+    old_ids = {v.poi_id for d in base_sol.days for v in d.visits}
+    new_ids = {v.poi_id for d in dyn_sol.days for v in d.visits}
+    removed_names = [inst.poi_map[pid].name for pid in sorted(old_ids - new_ids) if pid in inst.poi_map]
+    added_names = [inst.poi_map[pid].name for pid in sorted(new_ids - old_ids) if pid in inst.poi_map]
+
+    diff_info = {
+        "locked_count": len(locked_ids),
+        "removed_pois": removed_names,
+        "added_pois": added_names,
+        "delta_z1": round(dyn_sol.z1 - base_sol.z1, 2),
+        "delta_z2": round(dyn_sol.z2 - base_sol.z2, 2),
+        "delta_z3": round(dyn_sol.z3 - base_sol.z3, 1),
+        "delta_f": round(dyn_sol.f_score - base_sol.f_score, 4),
+        "delta_w": round(dyn_sol.avg_weather - base_sol.avg_weather, 3),
+        "is_adverse": is_adverse,
+        "live_weather": live_weather,
+        "trigger_mode": "Tự động thời gian thực" if req.auto_trigger else "Người dùng làm mới",
+        "event_summary": (
+            f"{event_label} — Ngày {cur_day_idx + 1} (từ {min_to_hhmm(cur_time)} • {live_weather['source']})"
+        ),
+    }
+
+    SESSION_STATE["active_solution"] = copy.deepcopy(dyn_sol)
+    return _serialize_solution(
+        inst,
+        dyn_sol,
+        live_weather["source"],
+        SESSION_STATE["routing_source"],
+        locked_poi_ids=locked_ids,
+        gps_info=gps_info,
+        diff_info=diff_info,
+        end_depot=SESSION_STATE.get("end_depot"),
+    )

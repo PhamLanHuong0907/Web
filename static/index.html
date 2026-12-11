@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SmartTrip AI — Lập lịch Du lịch Thông minh (PA3 + PA5 GPS)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- TOP HEADER -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">🧭</div>
+      <div>
+        <div class="brand-title">SmartTrip AI</div>
+        <div class="brand-sub">Lập lịch du lịch đa mục tiêu &amp; thời tiết (PA3 + PA5 GPS)</div>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <div class="preset-group">
+        <label for="sel-preset">Điểm đến mẫu:</label>
+        <select id="sel-preset" class="input-select"></select>
+      </div>
+      <button id="btn-gps-quick" class="btn btn-outline" title="Bật/tắt định vị GPS trực tiếp từ trình duyệt">
+        <span class="dot dot-off" id="gps-dot"></span>
+        <span id="gps-status-text">GPS: Tắt</span>
+      </button>
+      <button id="btn-plan-main" class="btn btn-primary">
+        ✨ Lập lịch tối ưu (PA3)
+      </button>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE -->
+  <main class="workspace">
+    <!-- LEFT SIDEBAR -->
+    <aside class="sidebar">
+      <div class="tabs-nav">
+        <button class="tab-btn active" data-tab="tab-pois">📍 Điểm đến</button>
+        <button class="tab-btn" data-tab="tab-prefs">🎛 Sở thích</button>
+        <button class="tab-btn" data-tab="tab-gps">🛰 GPS &amp; Động</button>
+      </div>
+
+      <!-- TAB 1: POI SELECTION -->
+      <section id="tab-pois" class="tab-panel active">
+        <div class="card depot-card">
+          <div class="card-header-sm">
+            <span>🏨 Điểm bắt đầu (Khách sạn / Xuất phát)</span>
+            <div style="display:flex;gap:6px;">
+              <button id="btn-depot-from-gps" class="btn-link" title="Đặt theo vị trí GPS hiện tại">📍 GPS</button>
+              <button id="btn-depot-pick-map" class="btn-link" title="Click trên bản đồ để chọn khách sạn bắt đầu">🗺 Bản đồ</button>
+            </div>
+          </div>
+          <div id="depot-name" class="depot-name">Đang tải...</div>
+          <div id="depot-coords" class="muted-xs">—</div>
+          <div class="search-box" style="margin-top:6px;">
+            <input id="inp-hotel-search" type="text" placeholder="Tìm khách sạn bắt đầu (VD: Metropole, Mường Thanh...)" />
+            <button id="btn-hotel-search" class="btn btn-sm btn-secondary">Tìm</button>
+          </div>
+          <div id="hotel-search-results" class="search-results hidden" style="margin-top:4px;"></div>
+
+          <label class="checkbox-row" style="margin-top:8px;font-size:11.5px;">
+            <input id="chk-diff-end-depot" type="checkbox" />
+            <span>Chọn điểm kết thúc (khách sạn về) khác điểm bắt đầu</span>
+          </label>
+          <div id="end-depot-box" class="hidden" style="margin-top:8px;padding-top:8px;border-top:1px dashed #cbd5e1;">
+            <div class="card-header-sm">
+              <span>🏁 Điểm kết thúc (Khách sạn về)</span>
+              <div style="display:flex;gap:6px;">
+                <button id="btn-end-depot-from-gps" class="btn-link">📍 GPS</button>
+                <button id="btn-end-depot-pick-map" class="btn-link">🗺 Bản đồ</button>
+              </div>
+            </div>
+            <div id="end-depot-name" class="depot-name" style="color:#ea580c;">Chưa chọn (dùng điểm bắt đầu)</div>
+            <div id="end-depot-coords" class="muted-xs">—</div>
+            <div class="search-box" style="margin-top:6px;">
+              <input id="inp-end-hotel-search" type="text" placeholder="Tìm khách sạn kết thúc..." />
+              <button id="btn-end-hotel-search" class="btn btn-sm btn-secondary">Tìm</button>
+            </div>
+            <div id="end-hotel-search-results" class="search-results hidden" style="margin-top:4px;"></div>
+          </div>
+        </div>
+
+        <div class="search-box">
+          <input id="inp-search" type="text" placeholder="Tìm thêm điểm tham quan (VD: Hồ Tây, Bà Nà...)" />
+          <button id="btn-search" class="btn btn-sm btn-secondary">Tìm</button>
+        </div>
+        <div id="search-results" class="search-results hidden"></div>
+
+        <div class="poi-toolbar">
+          <span id="poi-count-label" class="muted-sm">Đã chọn 0 / 0 điểm</span>
+          <div class="poi-toolbar-btns">
+            <button id="btn-select-all" class="btn-link">Chọn hết</button>
+            <span>·</span>
+            <button id="btn-clear-all" class="btn-link">Bỏ chọn</button>
+          </div>
+        </div>
+
+        <div id="poi-list" class="poi-list"></div>
+      </section>
+
+      <!-- TAB 2: PREFERENCES & SCHEDULE -->
+      <section id="tab-prefs" class="tab-panel">
+        <div class="card">
+          <div class="card-title">📅 Thời gian chuyến đi</div>
+          <div class="form-grid-2">
+            <div class="field">
+              <label>Từ ngày</label>
+              <input id="inp-start-date" type="date" />
+            </div>
+            <div class="field">
+              <label>Đến ngày</label>
+              <input id="inp-end-date" type="date" />
+            </div>
+            <div class="field">
+              <label>Bắt đầu (giờ)</label>
+              <input id="inp-day-start" type="number" min="5" max="12" step="0.5" value="8" />
+            </div>
+            <div class="field">
+              <label>Kết thúc (giờ)</label>
+              <input id="inp-day-end" type="number" min="15" max="23" step="0.5" value="20" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">⚖️ Phong cách tối ưu (PA3 Weighted Sum)</div>
+          <div class="style-pills">
+            <button class="pill active" data-l1="0.5" data-l2="0.3" data-l3="0.2">Cân bằng</button>
+            <button class="pill" data-l1="0.8" data-l2="0.1" data-l3="0.1">Tối đa trải nghiệm</button>
+            <button class="pill" data-l1="0.35" data-l2="0.5" data-l3="0.15">Gọn quãng đường</button>
+          </div>
+          <div class="form-grid-3">
+            <div class="field">
+              <label>λ₁ Trải nghiệm</label>
+              <input id="inp-l1" type="number" min="0" max="1" step="0.05" value="0.50" />
+            </div>
+            <div class="field">
+              <label>λ₂ Đường đi</label>
+              <input id="inp-l2" type="number" min="0" max="1" step="0.05" value="0.30" />
+            </div>
+            <div class="field">
+              <label>λ₃ Chờ đợi</label>
+              <input id="inp-l3" type="number" min="0" max="1" step="0.05" value="0.20" />
+            </div>
+          </div>
+          <div class="field" style="margin-top:8px;">
+            <label>Thời gian tối ưu PA3 (giây)</label>
+            <input id="inp-time-limit" type="number" min="1" max="15" step="1" value="4" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">❤️ Sở thích cá nhân (Uᵢ: 0 – 10)</div>
+          <div id="pref-sliders" class="slider-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: GPS & DYNAMIC RE-OPTIMIZATION (PA5) -->
+      <section id="tab-gps" class="tab-panel">
+        <div class="card gps-card">
+          <div class="card-title">🛰 Định vị GPS thời gian thực</div>
+          <p class="muted-sm">
+            Bật GPS để tự động nhận diện vị trí hiện tại của bạn, hoặc bấm chọn trên bản đồ để mô phỏng di chuyển.
+          </p>
+          <div class="btn-stack">
+            <button id="btn-gps-toggle" class="btn btn-secondary">📍 Bật theo dõi GPS trực tiếp</button>
+            <button id="btn-gps-pick" class="btn btn-outline">🗺 Chọn vị trí GPS bằng cách click bản đồ</button>
+          </div>
+          <div id="gps-readout" class="gps-readout">
+            <div><strong>Tọa độ:</strong> <span id="gps-latlon">Chưa có tín hiệu</span></div>
+            <div><strong>Điểm gần nhất:</strong> <span id="gps-nearest">—</span></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🕒 Trạng thái thời gian thực (Tự động)</div>
+          <div class="gps-readout">
+            <div><strong>Đồng hồ hệ thống:</strong> <span id="live-clock">—</span></div>
+            <div><strong>Khóa tiền tố:</strong> Tự động khóa các điểm trước giờ thực tế hiện tại 🔒</div>
+          </div>
+          <label class="checkbox-row" style="margin-top:10px;">
+            <input id="chk-auto-sync" type="checkbox" />
+            <span>Tự động làm mới thời tiết &amp; cập nhật PA5</span>
+          </label>
+          <div class="field" style="margin-top:6px;">
+            <label>Chu kỳ tự động kiểm tra</label>
+            <select id="sel-auto-interval" class="input-select full-width">
+              <option value="60000">Mỗi 1 phút (demo nhanh)</option>
+              <option value="300000" selected>Mỗi 5 phút (khuyến nghị)</option>
+              <option value="600000">Mỗi 10 phút</option>
+              <option value="900000">Mỗi 15 phút</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🌦 Thời tiết trực tuyến (OpenWeatherMap)</div>
+          <div id="live-weather-box" class="gps-readout">
+            <div class="muted-sm">Chưa đồng bộ — bấm nút Làm mới bên dưới hoặc bật Tự động cập nhật.</div>
+          </div>
+        </div>
+
+        <button id="btn-dynamic-update" class="btn btn-accent full-width">
+          🔄 Làm mới thời tiết &amp; Cập nhật hành trình (PA5)
+        </button>
+      </section>
+    </aside>
+
+    <!-- RIGHT CONTENT: KPI + MAP + TIMELINE -->
+    <section class="content">
+      <!-- KPI BAR -->
+      <div class="kpi-bar">
+        <div class="kpi-card">
+          <div class="kpi-label">Trải nghiệm (Z₁)</div>
+          <div id="kpi-z1" class="kpi-value">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Quãng đường (Z₂)</div>
+          <div id="kpi-z2" class="kpi-value">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Thời gian chờ (Z₃)</div>
+          <div id="kpi-z3" class="kpi-value">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Thời tiết TB (W̄)</div>
+          <div id="kpi-w" class="kpi-value">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Số điểm xếp được</div>
+          <div id="kpi-poi" class="kpi-value">—</div>
+        </div>
+        <div class="kpi-card kpi-algo">
+          <div class="kpi-label">Thuật toán đang dùng</div>
+          <div id="kpi-algo" class="kpi-value-sm">Chưa chạy</div>
+        </div>
+      </div>
+
+      <!-- DYNAMIC DIFF BANNER (SHOWN AFTER PA5) -->
+      <div id="diff-banner" class="diff-banner hidden"></div>
+
+      <!-- LIVE NAVIGATION BAR (SHOWN WHEN SCHEDULE EXISTS) -->
+      <div id="nav-bar" class="nav-bar hidden">
+        <div class="nav-bar-info">
+          <span class="nav-badge">🧭 Dẫn đường</span>
+          <span id="nav-target-text">Chọn một điểm trong lịch trình để bắt đầu dẫn đường từ vị trí GPS của bạn.</span>
+        </div>
+        <div class="nav-bar-actions">
+          <button id="btn-nav-next" class="btn btn-sm btn-primary">🧭 Dẫn tới điểm tiếp theo</button>
+          <a id="link-nav-gmaps" class="btn btn-sm btn-outline hidden" target="_blank" rel="noopener">🗺 Mở Google Maps</a>
+          <button id="btn-nav-clear" class="btn btn-sm btn-secondary hidden">✖ Tắt</button>
+        </div>
+      </div>
+
+      <!-- MAP & TIMELINE SPLIT -->
+      <div class="main-split">
+        <div class="map-wrap">
+          <div id="map"></div>
+          <div id="map-hint" class="map-hint hidden">
+            🖱️ Click vào bất kỳ vị trí nào trên bản đồ để đặt vị trí GPS mô phỏng
+          </div>
+          <div id="map-meta" class="map-meta">Sẵn sàng — chọn điểm đến và bấm "Lập lịch tối ưu (PA3)"</div>
+        </div>
+
+        <div class="timeline-wrap">
+          <div class="timeline-header">
+            <div class="right-view-tabs">
+              <button class="rview-btn active" data-rview="schedule">📅 Lịch trình</button>
+              <button class="rview-btn" data-rview="weather">🌦 Dự báo theo giờ</button>
+            </div>
+            <div id="day-pills" class="day-pills"></div>
+          </div>
+          <div id="timeline-body" class="timeline-body">
+            <div class="empty-state">
+              <div class="empty-icon">🗺️</div>
+              <p>Chọn các địa điểm yêu thích bên trái rồi nhấn <strong>✨ Lập lịch tối ưu (PA3)</strong>.</p>
+              <p class="muted-sm">Hệ thống tự nhận vị trí <strong>GPS</strong>, hiển thị <strong>dự báo thời tiết theo khung giờ</strong> và hỗ trợ <strong>dẫn đường</strong> từng chặng.</p>
+            </div>
+          </div>
+          <div id="weather-forecast-body" class="timeline-body hidden">
+            <div class="empty-state">
+              <div class="empty-icon">🌦️</div>
+              <p>Bấm <strong>✨ Lập lịch tối ưu (PA3)</strong> để xem bảng dự báo thời tiết theo khung giờ cho từng khu vực.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- LOADING OVERLAY -->
+  <div id="loading-overlay" class="loading-overlay hidden">
+    <div class="spinner-box">
+      <div class="spinner"></div>
+      <div id="loading-text">Đang tối ưu lịch trình...</div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

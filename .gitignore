@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.env.local
+.vercel
+*.log
+core/weather_cache.json
+core/poi_ratings_cache.json
+.DS_Store
+Thumbs.db
