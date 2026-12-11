@@ -494,24 +494,65 @@ def get_presets():
 
 
 @app.get("/api/search-poi")
-def search_poi(q: str = Query(..., min_length=2)):
+def search_poi(
+    q: str = Query(..., min_length=2),
+    lat: Optional[float] = Query(None),
+    lon: Optional[float] = Query(None),
+):
     q_clean = q.strip()
-    raw = api_services.search_osm_places(q_clean, limit=8)
+    raw: List[Dict[str, Any]] = []
 
-    # Fallback sang Photon (Komoot OpenStreetMap Geocoder) nếu Nominatim bị giới hạn/không trả kết quả
+    # Ưu tiên tìm kiếm quanh tọa độ khu vực đang chọn (tránh ra quán tên "Hanoi..." ở Đức/châu Âu!)
+    in_vn = (lat is None or lon is None) or (8.0 <= lat <= 24.5 and 101.5 <= lon <= 110.5)
+    try:
+        nom_params: Dict[str, Any] = {
+            "q": q_clean,
+            "format": "json",
+            "limit": 8,
+            "addressdetails": 1,
+            "accept-language": "vi,en",
+        }
+        if in_vn:
+            nom_params["countrycodes"] = "vn"
+        if lat is not None and lon is not None:
+            nom_params["viewbox"] = f"{lon - 0.5:.4f},{lat + 0.5:.4f},{lon + 0.5:.4f},{lat - 0.5:.4f}"
+        resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params=nom_params,
+            headers=api_services.OSM_HEADERS,
+            timeout=10,
+        )
+        resp.raise_for_status()
+        for item in resp.json():
+            display = item.get("display_name", "")
+            short_name = item.get("name") or display.split(",")[0].strip()
+            raw.append({
+                "name": short_name,
+                "display_name": display,
+                "lat": float(item["lat"]),
+                "lon": float(item["lon"]),
+                "category": item.get("class", ""),
+                "type": item.get("type", ""),
+            })
+    except Exception:
+        pass
+
+    # Fallback sang Photon (Komoot OSM) có ưu tiên khoảng cách gần (lat, lon)
     if not raw:
         try:
-            resp = requests.get(
-                "https://photon.komoot.io/api/",
-                params={"q": q_clean, "limit": 8},
-                timeout=8,
-            )
+            ph_params: Dict[str, Any] = {"q": q_clean, "limit": 8}
+            if lat is not None and lon is not None:
+                ph_params["lat"] = round(lat, 4)
+                ph_params["lon"] = round(lon, 4)
+            resp = requests.get("https://photon.komoot.io/api/", params=ph_params, timeout=8)
             resp.raise_for_status()
             feats = resp.json().get("features", [])
             for ft in feats:
                 props = ft.get("properties", {})
                 coords = ft.get("geometry", {}).get("coordinates", [])
                 if len(coords) < 2:
+                    continue
+                if in_vn and props.get("countrycode", "").upper() not in ("", "VN"):
                     continue
                 name = props.get("name") or props.get("street") or q_clean
                 addr_parts = [
@@ -532,6 +573,9 @@ def search_poi(q: str = Query(..., min_length=2)):
                 })
         except Exception:
             pass
+
+    if lat is not None and lon is not None and raw:
+        raw.sort(key=lambda it: api_services.haversine_km(lat, lon, it["lat"], it["lon"]))
 
     results = []
     for item in raw:

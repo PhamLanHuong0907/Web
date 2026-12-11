@@ -910,7 +910,9 @@ async function runSearchPoi() {
   box.innerHTML = `<div class="search-item muted-sm">Đang tìm kiếm trên OpenStreetMap...</div>`;
   box.classList.remove("hidden");
   try {
-    const resp = await fetch(`/api/search-poi?q=${encodeURIComponent(q)}`);
+    const center = state.depot || (state.map ? { lat: state.map.getCenter().lat, lon: state.map.getCenter().lng } : null);
+    const bias = center ? `&lat=${center.lat.toFixed(4)}&lon=${center.lon.toFixed(4)}` : "";
+    const resp = await fetch(`/api/search-poi?q=${encodeURIComponent(q)}${bias}`);
     const data = await resp.json();
     box.innerHTML = "";
     if (!data.results.length) {
@@ -985,7 +987,9 @@ async function runSearchHotel(isEnd = false) {
   box.innerHTML = `<div class="search-item muted-sm">Đang tìm khách sạn / địa điểm...</div>`;
   box.classList.remove("hidden");
   try {
-    const resp = await fetch(`/api/search-poi?q=${encodeURIComponent(q)}`);
+    const center = state.depot || (state.map ? { lat: state.map.getCenter().lat, lon: state.map.getCenter().lng } : null);
+    const bias = center ? `&lat=${center.lat.toFixed(4)}&lon=${center.lon.toFixed(4)}` : "";
+    const resp = await fetch(`/api/search-poi?q=${encodeURIComponent(q)}${bias}`);
     const data = await resp.json();
     box.innerHTML = "";
     if (!data.results.length) {
