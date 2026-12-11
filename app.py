@@ -281,36 +281,25 @@ def _dict_to_poi(d: POIInput, pid: int) -> POI:
     )
 
 
-def _build_hourly_weather_forecast(inst: ProblemInstance) -> List[Dict[str, Any]]:
+def _build_poi_weather_forecast(inst: ProblemInstance) -> List[Dict[str, Any]]:
     """
-    Tổng hợp dự báo thời tiết theo khung giờ cho từng khu vực địa lý (gom lưới ~3km)
-    trên từng ngày của chuyến đi.
+    Tổng hợp dự báo thời tiết theo khung giờ RIÊNG CHO TỪNG POI (không gộp khu vực)
+    trên từng ngày của chuyến đi, tính W_{i,t} theo đúng môi trường của từng POI.
     """
     wm = inst.weather_model
     cfg = inst.config
     trip_dates = cfg.trip_dates()
-
-    # Gom POI theo khu vực (lưới ~3km = 0.03 độ)
-    zones: Dict[Tuple[float, float], List[POI]] = {}
-    for p in inst.pois:
-        zk = (round(p.lat / 0.03) * 0.03, round(p.lon / 0.03) * 0.03)
-        zones.setdefault(zk, []).append(p)
-
-    # Tạo POI đại diện Outdoor để đo mức độ phù hợp thời tiết W_outdoor cho từng khung giờ
-    probe_outdoor = POI(id=-1, name="Probe", lat=0.0, lon=0.0, environment="Outdoor", shelter_count=1)
     days_forecast: List[Dict[str, Any]] = []
 
     for k in range(cfg.num_days):
-        areas_out = []
-        for idx_z, ((zlat, zlon), z_pois) in enumerate(zones.items(), start=1):
-            rep = z_pois[0]
-            recs = wm.records_by_poi_day.get((rep.id, k), [])
-            # Lọc các mốc giờ nằm trong khoảng [day_start_min - 60, day_end_min + 60]
+        pois_out = []
+        for p in inst.pois:
+            recs = wm.records_by_poi_day.get((p.id, k), [])
             slots = []
             for r in sorted(recs, key=lambda x: x.timestamp_min):
                 if r.timestamp_min < cfg.day_start_min - 60.0 or r.timestamp_min > cfg.day_end_min + 60.0:
                     continue
-                w_out, _ = wm.compute_suitability(probe_outdoor, r)
+                w_poi, _ = wm.compute_suitability(p, r)
                 slots.append({
                     "time_str": min_to_hhmm(r.timestamp_min),
                     "timestamp_min": r.timestamp_min,
@@ -321,22 +310,15 @@ def _build_hourly_weather_forecast(inst: ProblemInstance) -> List[Dict[str, Any]
                     "wind_ms": round(r.wind_speed, 1) if r.wind_speed is not None else None,
                     "weather_main": r.weather_main,
                     "weather_desc": r.weather_desc or r.weather_main,
-                    "w_outdoor": round(w_out, 2),
+                    "w_val": round(w_poi, 2),
                     "source": r.source,
                 })
-
-            poi_names = [p.name for p in z_pois]
-            area_title = (
-                poi_names[0]
-                if len(poi_names) == 1
-                else f"Khu vực {poi_names[0]} (+{len(poi_names) - 1} điểm)"
-            )
-            areas_out.append({
-                "area_id": idx_z,
-                "area_name": area_title,
-                "lat": round(zlat, 4),
-                "lon": round(zlon, 4),
-                "pois": poi_names,
+            pois_out.append({
+                "poi_id": p.id,
+                "poi_name": p.name,
+                "environment": p.environment,
+                "lat": round(p.lat, 4),
+                "lon": round(p.lon, 4),
                 "slots": slots,
             })
 
@@ -344,10 +326,75 @@ def _build_hourly_weather_forecast(inst: ProblemInstance) -> List[Dict[str, Any]
             "day_idx": k,
             "day_number": k + 1,
             "day_date": trip_dates[k].strftime("%d/%m/%Y"),
-            "areas": areas_out,
+            "pois": pois_out,
         })
 
     return days_forecast
+
+
+def _build_schedule_weather_forecast(inst: ProblemInstance, sol: Solution) -> List[Dict[str, Any]]:
+    """
+    Dự báo thời tiết THEO LỊCH TRÌNH: hiển thị ĐẦY ĐỦ từng POI đã xếp theo đúng thứ tự (#1 -> #m)
+    trong mỗi ngày, kèm thời tiết tại đúng khung giờ tham quan và dải dự báo theo giờ của POI đó.
+    """
+    wm = inst.weather_model
+    cfg = inst.config
+    days_out: List[Dict[str, Any]] = []
+
+    for ds in sol.days:
+        k = ds.day_idx
+        visits_weather = []
+        for idx, v in enumerate(ds.visits, start=1):
+            p = inst.poi_map.get(v.poi_id)
+            if p is None:
+                continue
+            recs = sorted(wm.records_by_poi_day.get((p.id, k), []), key=lambda x: x.timestamp_min)
+            mid_t = 0.5 * (v.start_time + v.depart_time)
+            nearest_rec = min(recs, key=lambda x: abs(x.timestamp_min - mid_t)) if recs else None
+
+            slots = []
+            for r in recs:
+                if r.timestamp_min < cfg.day_start_min - 60.0 or r.timestamp_min > cfg.day_end_min + 60.0:
+                    continue
+                w_poi, _ = wm.compute_suitability(p, r)
+                is_active = (nearest_rec is not None and abs(r.timestamp_min - nearest_rec.timestamp_min) < 1e-3)
+                slots.append({
+                    "time_str": min_to_hhmm(r.timestamp_min),
+                    "timestamp_min": r.timestamp_min,
+                    "temp_c": round(r.temp_c, 1) if r.temp_c is not None else None,
+                    "rain_mm_h": round(r.rain_mm_h, 1) if r.rain_mm_h is not None else 0.0,
+                    "wind_ms": round(r.wind_speed, 1) if r.wind_speed is not None else None,
+                    "weather_desc": r.weather_desc or r.weather_main,
+                    "w_val": round(w_poi, 2),
+                    "is_visit_slot": is_active,
+                })
+
+            visits_weather.append({
+                "order": idx,
+                "poi_id": v.poi_id,
+                "poi_name": v.poi_name,
+                "environment": v.environment,
+                "lat": round(p.lat, 4),
+                "lon": round(p.lon, 4),
+                "start_str": min_to_hhmm(v.start_time),
+                "depart_str": min_to_hhmm(v.depart_time),
+                "duration_min": round(v.duration, 0),
+                "avg_weather": round(v.avg_weather, 2),
+                "visit_temp_c": round(nearest_rec.temp_c, 1) if (nearest_rec and nearest_rec.temp_c is not None) else None,
+                "visit_rain_mm_h": round(nearest_rec.rain_mm_h, 1) if (nearest_rec and nearest_rec.rain_mm_h is not None) else 0.0,
+                "visit_wind_ms": round(nearest_rec.wind_speed, 1) if (nearest_rec and nearest_rec.wind_speed is not None) else None,
+                "visit_desc": (nearest_rec.weather_desc or nearest_rec.weather_main) if nearest_rec else "Ổn định",
+                "slots": slots,
+            })
+
+        days_out.append({
+            "day_idx": k,
+            "day_number": k + 1,
+            "day_date": ds.day_date.strftime("%d/%m/%Y"),
+            "visits": visits_weather,
+        })
+
+    return days_out
 
 
 def _serialize_solution(
@@ -454,7 +501,8 @@ def _serialize_solution(
         "unvisited_pois": unvisited_pois,
         "weather_source": weather_source,
         "routing_source": routing_source,
-        "weather_forecast": _build_hourly_weather_forecast(inst),
+        "schedule_weather": _build_schedule_weather_forecast(inst, sol),
+        "poi_weather": _build_poi_weather_forecast(inst),
         "gps_info": gps_info,
         "diff_info": diff_info,
     }
@@ -742,7 +790,7 @@ def preview_poi_weather(req: PoiWeatherRequest):
         preferences=UserPreferences(),
     )
     return {
-        "weather_forecast": _build_hourly_weather_forecast(dummy_inst),
+        "poi_weather": _build_poi_weather_forecast(dummy_inst),
         "weather_source": weather_src,
     }
 

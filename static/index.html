@@ -273,7 +273,8 @@
           <div class="timeline-header">
             <div class="right-view-tabs">
               <button class="rview-btn active" data-rview="schedule">📅 Lịch trình</button>
-              <button class="rview-btn" data-rview="weather">🌦 Dự báo theo giờ</button>
+              <button class="rview-btn" data-rview="sched_weather">🗓 Thời tiết Lịch trình</button>
+              <button class="rview-btn" data-rview="poi_weather">🌦 Thời tiết POI</button>
             </div>
             <div id="day-pills" class="day-pills"></div>
           </div>
@@ -281,13 +282,19 @@
             <div class="empty-state">
               <div class="empty-icon">🗺️</div>
               <p>Chọn các địa điểm yêu thích bên trái rồi nhấn <strong>✨ Lập lịch tối ưu (PA3)</strong>.</p>
-              <p class="muted-sm">Hệ thống tự nhận vị trí <strong>GPS</strong>, hiển thị <strong>dự báo thời tiết theo khung giờ</strong> và hỗ trợ <strong>dẫn đường</strong> từng chặng.</p>
+              <p class="muted-sm">Hệ thống tự nhận vị trí <strong>GPS</strong>, hiển thị <strong>dự báo thời tiết theo lịch trình &amp; từng POI</strong> và hỗ trợ <strong>dẫn đường</strong> từng chặng.</p>
             </div>
           </div>
-          <div id="weather-forecast-body" class="timeline-body hidden">
+          <div id="sched-weather-body" class="timeline-body hidden">
+            <div class="empty-state">
+              <div class="empty-icon">🗓️</div>
+              <p>Bấm <strong>✨ Lập lịch tối ưu (PA3)</strong> để xem dự báo thời tiết chi tiết của <strong>từng điểm theo đúng thứ tự lịch trình</strong>.</p>
+            </div>
+          </div>
+          <div id="poi-weather-body" class="timeline-body hidden">
             <div class="empty-state">
               <div class="empty-icon">🌦️</div>
-              <p>Bấm <strong>✨ Lập lịch tối ưu (PA3)</strong> để xem bảng dự báo thời tiết theo khung giờ cho từng khu vực.</p>
+              <p>Tìm kiếm một POI hoặc bấm biểu tượng <strong>🌦</strong> trên bất kỳ điểm đến nào bên trái để xem dự báo thời tiết riêng của điểm đó trong các ngày du lịch.</p>
             </div>
           </div>
         </div>

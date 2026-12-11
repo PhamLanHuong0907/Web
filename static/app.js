@@ -12,9 +12,11 @@ const state = {
   pois: [],          // each item has { ...poi, selected: true }
   categoryScores: {},
   solution: null,
-  weatherForecast: [],
+  scheduleWeather: [],
+  poiWeather: [],
+  poiWeatherTitle: "",
   selectedDayFilter: "ALL",
-  rightView: "schedule", // "schedule" | "weather"
+  rightView: "schedule", // "schedule" | "sched_weather" | "poi_weather"
   // GPS & Auto-Sync state
   gpsWatchId: null,
   gpsLat: null,
@@ -204,6 +206,7 @@ function renderPoiList() {
         <div class="poi-top">
           <div class="poi-name" title="${poi.name}">${poi.name}</div>
           <div style="display:flex;align-items:center;gap:4px;">
+            <button class="btn-mini" data-wf-idx="${idx}" title="Xem dự báo thời tiết riêng của điểm này">🌦</button>
             <span class="badge badge-${poi.environment}" data-env-idx="${idx}" title="Bấm để đổi môi trường">${poi.environment}</span>
             <button class="btn-del-poi" data-del-idx="${idx}" title="Xóa điểm này">×</button>
           </div>
@@ -236,6 +239,14 @@ function renderPoiList() {
       const next = order[(order.indexOf(state.pois[idx].environment) + 1) % 3];
       state.pois[idx].environment = next;
       renderPoiList();
+    });
+  });
+
+  list.querySelectorAll("[data-wf-idx]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      const idx = Number(e.target.dataset.wfIdx);
+      const p = state.pois[idx];
+      if (p) fetchAndShowPoiWeather([p], `${p.name} (${p.environment})`);
     });
   });
 
@@ -533,13 +544,18 @@ function renderSolution(sol) {
   });
 
   $("nav-bar").classList.remove("hidden");
-  state.weatherForecast = sol.weather_forecast || [];
-  renderWeatherForecast(state.weatherForecast);
+  state.scheduleWeather = sol.schedule_weather || [];
+  renderScheduleWeather(state.scheduleWeather);
+  if (!state.poiWeather.length && sol.poi_weather) {
+    state.poiWeather = sol.poi_weather;
+    state.poiWeatherTitle = "Tất cả điểm đến đã chọn";
+    renderPoiWeather(state.poiWeather, state.poiWeatherTitle);
+  }
   renderSolutionOnMap(sol);
   updateGpsNearestDisplay();
 }
 
-function renderDayPillsFromForecast(days) {
+function renderDayPillsFromDays(days) {
   const pills = $("day-pills");
   if (!days || !days.length) return;
   pills.innerHTML = "";
@@ -548,11 +564,7 @@ function renderDayPillsFromForecast(days) {
   allBtn.textContent = "Tất cả";
   allBtn.onclick = () => {
     state.selectedDayFilter = "ALL";
-    if (state.solution) renderSolution(state.solution);
-    else {
-      renderDayPillsFromForecast(state.weatherForecast);
-      renderWeatherForecast(state.weatherForecast);
-    }
+    refreshRightPanels();
   };
   pills.appendChild(allBtn);
 
@@ -562,21 +574,95 @@ function renderDayPillsFromForecast(days) {
     b.textContent = `Ngày ${day.day_number}`;
     b.onclick = () => {
       state.selectedDayFilter = String(day.day_number);
-      if (state.solution) renderSolution(state.solution);
-      else {
-        renderDayPillsFromForecast(state.weatherForecast);
-        renderWeatherForecast(state.weatherForecast);
-      }
+      refreshRightPanels();
     };
     pills.appendChild(b);
   });
 }
 
-function renderWeatherForecast(days, highlightTitle = "") {
-  const wfBody = $("weather-forecast-body");
+function refreshRightPanels() {
+  if (state.solution) {
+    renderSolution(state.solution);
+  }
+  if (state.poiWeather.length) {
+    if (!state.solution) renderDayPillsFromDays(state.poiWeather);
+    renderPoiWeather(state.poiWeather, state.poiWeatherTitle);
+  }
+}
+
+function _renderSlotsStrip(slots) {
+  return (slots || [])
+    .map((sl) => {
+      const wv = sl.w_val ?? 1.0;
+      const cls = wv >= 0.8 ? "wf-slot-good" : wv >= 0.55 ? "wf-slot-mid" : "wf-slot-bad";
+      const activeCls = sl.is_visit_slot ? " wf-slot-active" : "";
+      const icon = sl.rain_mm_h >= 5 ? "⛈️" : sl.rain_mm_h > 0.2 ? "🌧️" : wv >= 0.8 ? "☀️" : "⛅";
+      return `
+        <div class="wf-slot ${cls}${activeCls}">
+          <div class="wf-time">${sl.time_str}${sl.is_visit_slot ? " ★" : ""}</div>
+          <div class="wf-icon">${icon}</div>
+          <div class="wf-temp">${sl.temp_c !== null ? sl.temp_c + "°C" : "—"}</div>
+          <div class="wf-sub">🌧 ${sl.rain_mm_h} mm/h</div>
+          <div class="wf-sub">💨 ${sl.wind_ms !== null ? sl.wind_ms : "—"} m/s</div>
+          <div class="wf-sub"><strong>W=${wv.toFixed(2)}</strong></div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderScheduleWeather(days) {
+  const box = $("sched-weather-body");
+  box.innerHTML = "";
+  if (!days || !days.length) {
+    box.innerHTML = `<div class="empty-state"><p class="muted-sm">Bấm <strong>✨ Lập lịch tối ưu (PA3)</strong> để xem thời tiết từng điểm theo đúng lịch trình.</p></div>`;
+    return;
+  }
+
+  days.forEach((day) => {
+    if (state.selectedDayFilter !== "ALL" && Number(state.selectedDayFilter) !== day.day_number) return;
+    const color = DAY_COLORS[day.day_idx % DAY_COLORS.length];
+    const dayHead = document.createElement("div");
+    dayHead.className = "day-section-head";
+    dayHead.style.background = color;
+    dayHead.style.borderRadius = "8px";
+    dayHead.innerHTML = `<span>🗓 Thời tiết Lịch trình — Ngày ${day.day_number} (${day.day_date})</span><span>${day.visits.length} điểm</span>`;
+    box.appendChild(dayHead);
+
+    if (!day.visits.length) {
+      box.innerHTML += `<div class="wf-area-card" style="padding:10px;" class="muted-sm">Không có điểm tham quan trong ngày này.</div>`;
+      return;
+    }
+
+    day.visits.forEach((v) => {
+      const card = document.createElement("div");
+      card.className = "wf-area-card";
+      const wCls = v.avg_weather >= 0.8 ? "w-good" : v.avg_weather >= 0.55 ? "w-mid" : "w-bad";
+      const wIcon = v.visit_rain_mm_h >= 5 ? "⛈️" : v.visit_rain_mm_h > 0.2 ? "🌧️" : v.avg_weather >= 0.8 ? "☀️" : "⛅";
+      card.innerHTML = `
+        <div class="wf-area-head">
+          <span><strong style="color:${color};">#${v.order}</strong> ${v.poi_name} <span class="badge badge-${v.environment}">${v.environment}</span></span>
+          <span class="muted-xs">🕒 ${v.start_str}–${v.depart_str}</span>
+        </div>
+        <div class="wf-visit-summary">
+          <span class="w-chip ${wCls}">${wIcon} Khi tham quan: W = ${v.avg_weather.toFixed(2)}</span>
+          <span>🌡 ${v.visit_temp_c !== null ? v.visit_temp_c + "°C" : "—"}</span>
+          <span>🌧 ${v.visit_rain_mm_h} mm/h</span>
+          <span>💨 ${v.visit_wind_ms !== null ? v.visit_wind_ms + " m/s" : "—"}</span>
+          <span class="muted-xs">(${v.visit_desc})</span>
+        </div>
+        <div class="wf-slots">${_renderSlotsStrip(v.slots) || '<div class="muted-sm">Không có bản ghi khung giờ.</div>'}</div>
+      `;
+      box.appendChild(card);
+    });
+  });
+}
+
+function renderPoiWeather(days, highlightTitle = "") {
+  const wfBody = $("poi-weather-body");
   wfBody.innerHTML = "";
   if (!days || !days.length) {
-    wfBody.innerHTML = `<div class="empty-state"><p class="muted-sm">Chưa có dữ liệu dự báo theo giờ.</p></div>`;
+    wfBody.innerHTML = `<div class="empty-state"><p class="muted-sm">Bấm biểu tượng <strong>🌦</strong> trên bất kỳ điểm đến nào để xem dự báo thời tiết riêng.</p></div>`;
     return;
   }
 
@@ -584,7 +670,7 @@ function renderWeatherForecast(days, highlightTitle = "") {
     const note = document.createElement("div");
     note.className = "diff-banner";
     note.style.marginBottom = "4px";
-    note.innerHTML = `<span>🌦 <strong>Dự báo thời tiết cho điểm vừa chọn:</strong> ${highlightTitle}</span>`;
+    note.innerHTML = `<span>🌦 <strong>Dự báo riêng của POI:</strong> ${highlightTitle}</span>`;
     wfBody.appendChild(note);
   }
 
@@ -595,36 +681,18 @@ function renderWeatherForecast(days, highlightTitle = "") {
     dayHead.className = "day-section-head";
     dayHead.style.background = color;
     dayHead.style.borderRadius = "8px";
-    dayHead.innerHTML = `<span>🌦 Dự báo Ngày ${day.day_number} (${day.day_date})</span><span>${day.areas.length} khu vực</span>`;
+    dayHead.innerHTML = `<span>🌦 Ngày ${day.day_number} (${day.day_date})</span><span>${day.pois.length} POI</span>`;
     wfBody.appendChild(dayHead);
 
-    day.areas.forEach((area) => {
+    day.pois.forEach((p) => {
       const card = document.createElement("div");
       card.className = "wf-area-card";
-      const slotsHtml = (area.slots || [])
-        .map((sl) => {
-          const cls = sl.w_outdoor >= 0.8 ? "wf-slot-good" : sl.w_outdoor >= 0.55 ? "wf-slot-mid" : "wf-slot-bad";
-          const icon =
-            sl.rain_mm_h >= 5 ? "⛈️" : sl.rain_mm_h > 0.2 ? "🌧️" : sl.w_outdoor >= 0.8 ? "☀️" : "⛅";
-          return `
-            <div class="wf-slot ${cls}">
-              <div class="wf-time">${sl.time_str}</div>
-              <div class="wf-icon">${icon}</div>
-              <div class="wf-temp">${sl.temp_c !== null ? sl.temp_c + "°C" : "—"}</div>
-              <div class="wf-sub">🌧 ${sl.rain_mm_h} mm/h</div>
-              <div class="wf-sub">💨 ${sl.wind_ms !== null ? sl.wind_ms : "—"} m/s</div>
-              <div class="wf-sub"><strong>W=${sl.w_outdoor.toFixed(2)}</strong></div>
-            </div>
-          `;
-        })
-        .join("");
-
       card.innerHTML = `
         <div class="wf-area-head">
-          <span>📍 ${area.area_name}</span>
-          <span class="muted-xs">${area.lat}, ${area.lon}</span>
+          <span>📍 ${p.poi_name} <span class="badge badge-${p.environment}">${p.environment}</span></span>
+          <span class="muted-xs">${p.lat}, ${p.lon}</span>
         </div>
-        <div class="wf-slots">${slotsHtml || '<div class="muted-sm">Không có bản ghi khung giờ.</div>'}</div>
+        <div class="wf-slots">${_renderSlotsStrip(p.slots) || '<div class="muted-sm">Không có bản ghi khung giờ.</div>'}</div>
       `;
       wfBody.appendChild(card);
     });
@@ -637,13 +705,14 @@ function switchRightView(viewName) {
     b.classList.toggle("active", b.dataset.rview === viewName);
   });
   $("timeline-body").classList.toggle("hidden", viewName !== "schedule");
-  $("weather-forecast-body").classList.toggle("hidden", viewName !== "weather");
+  $("sched-weather-body").classList.toggle("hidden", viewName !== "sched_weather");
+  $("poi-weather-body").classList.toggle("hidden", viewName !== "poi_weather");
 }
 
 async function fetchAndShowPoiWeather(poisToPreview, highlightTitle = "") {
   if (!poisToPreview || !poisToPreview.length) return;
-  switchRightView("weather");
-  $("weather-forecast-body").innerHTML = `<div class="empty-state"><p class="muted-sm">Đang tải dự báo thời tiết theo khung giờ...</p></div>`;
+  switchRightView("poi_weather");
+  $("poi-weather-body").innerHTML = `<div class="empty-state"><p class="muted-sm">Đang tải dự báo thời tiết theo khung giờ...</p></div>`;
   try {
     const resp = await fetch("/api/poi-weather", {
       method: "POST",
@@ -657,10 +726,11 @@ async function fetchAndShowPoiWeather(poisToPreview, highlightTitle = "") {
       }),
     });
     const data = await resp.json();
-    state.weatherForecast = data.weather_forecast || [];
+    state.poiWeather = data.poi_weather || [];
+    state.poiWeatherTitle = highlightTitle;
     state.selectedDayFilter = "ALL";
-    renderDayPillsFromForecast(state.weatherForecast);
-    renderWeatherForecast(state.weatherForecast, highlightTitle);
+    if (!state.solution) renderDayPillsFromDays(state.poiWeather);
+    renderPoiWeather(state.poiWeather, highlightTitle);
   } catch (err) {
     showToast("Không tải được dự báo thời tiết POI: " + err.message);
   }
@@ -1217,14 +1287,14 @@ function bindEvents() {
     showToast("Đã đặt điểm kết thúc tại vị trí GPS của bạn!");
   });
 
-  // Right view toggle: Schedule vs Hourly Weather Forecast
+  // Right view toggle: Schedule vs Schedule Weather vs Individual POI Weather
   document.querySelectorAll(".rview-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const targetView = btn.dataset.rview;
       switchRightView(targetView);
-      if (targetView === "weather" && (!state.weatherForecast || !state.weatherForecast.length)) {
+      if (targetView === "poi_weather" && (!state.poiWeather || !state.poiWeather.length)) {
         const sel = state.pois.filter((p) => p.selected);
-        if (sel.length) fetchAndShowPoiWeather(sel);
+        if (sel.length) fetchAndShowPoiWeather(sel, "Tất cả điểm đến đã chọn");
       }
     });
   });
