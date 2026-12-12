@@ -555,6 +555,7 @@ def _serialize_solution(
             "day_idx": ds.day_idx,
             "day_number": ds.day_idx + 1,
             "day_date": ds.day_date.strftime("%d/%m/%Y"),
+            "day_date_iso": ds.day_date.isoformat(),
             "depart_str": min_to_hhmm(ds.depart_depot_time),
             "return_str": ret_time_str,
             "return_dist_km": round(ret_dist_km, 2),
@@ -1058,7 +1059,6 @@ def check_live_alerts(req: DynamicUpdateRequest):
         except ValueError:
             pass
     delta_days = (today_d - inst.config.start_date).days
-    cur_day_idx = max(0, min(inst.config.num_days - 1, int(req.sim_day_idx))) if req.sim_day_idx is not None else max(0, min(inst.config.num_days - 1, delta_days))
     real_now_min = float(req.client_time_min) if req.client_time_min is not None else float(now_dt.hour * 60 + now_dt.minute)
     if req.sim_time_str:
         try:
@@ -1066,6 +1066,41 @@ def check_live_alerts(req: DynamicUpdateRequest):
             real_now_min = float(int(hh) * 60 + int(mm))
         except Exception:
             pass
+
+    # Nếu không bật chế độ mô phỏng ngày và chuyến đi chưa bắt đầu (hoặc đã kết thúc),
+    # KHÔNG được ép ngày hiện tại vào Ngày 1 và KHÔNG báo trễ lịch trình!
+    if req.sim_day_idx is None:
+        if delta_days < 0:
+            return {
+                "has_alert": False,
+                "trip_phase": "before",
+                "days_until_start": -delta_days,
+                "weather_changed": False,
+                "weather_event": event_label,
+                "live_weather": live_weather,
+                "gps_mismatch": False,
+                "mismatch_type": None,
+                "mismatch_poi_id": None,
+                "mismatch_poi_name": None,
+                "mismatch_detail": "",
+                "effective_time_str": min_to_hhmm(real_now_min),
+            }
+        if delta_days >= inst.config.num_days:
+            return {
+                "has_alert": False,
+                "trip_phase": "after",
+                "weather_changed": False,
+                "weather_event": event_label,
+                "live_weather": live_weather,
+                "gps_mismatch": False,
+                "mismatch_type": None,
+                "mismatch_poi_id": None,
+                "mismatch_poi_name": None,
+                "mismatch_detail": "",
+                "effective_time_str": min_to_hhmm(real_now_min),
+            }
+
+    cur_day_idx = max(0, min(inst.config.num_days - 1, int(req.sim_day_idx))) if req.sim_day_idx is not None else delta_days
 
     visited_set = set(req.visited_poi_ids or [])
     visiting_id = req.visiting_poi_id
@@ -1147,6 +1182,7 @@ def dynamic_update(req: DynamicUpdateRequest):
         except ValueError:
             pass
     delta_days = (today_d - inst.config.start_date).days
+    is_before_trip = req.sim_day_idx is None and delta_days < 0
     if req.sim_day_idx is not None:
         cur_day_idx = max(0, min(inst.config.num_days - 1, int(req.sim_day_idx)))
     else:
@@ -1159,7 +1195,12 @@ def dynamic_update(req: DynamicUpdateRequest):
             real_now_min = float(int(parts[0]) * 60 + int(parts[1]))
         except Exception:
             pass
-    cur_time = max(inst.config.day_start_min, min(inst.config.day_end_min - 10.0, real_now_min))
+    # Nếu chuyến đi chưa bắt đầu (ngày khởi hành ở tương lai), tái tối ưu từ đầu Ngày 1 (day_start_min),
+    # không lấy giờ hiện tại của hôm nay để khóa/đẩy lịch ngày mai.
+    if is_before_trip and not req.sim_time_str:
+        cur_time = inst.config.day_start_min
+    else:
+        cur_time = max(inst.config.day_start_min, min(inst.config.day_end_min - 10.0, real_now_min))
 
     # 2. Xác định tọa độ GPS, trạng thái tham quan và ma trận chặng đầu từ GPS thực tế
     q_lat = float(req.gps_lat) if req.gps_lat is not None else inst.depot.lat

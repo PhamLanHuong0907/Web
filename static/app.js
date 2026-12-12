@@ -534,7 +534,7 @@ function renderSolution(sol) {
         const isCompleted = state.visitedPoiIds.has(v.poi_id) || v.status === "completed";
         const isVisiting = !isCompleted && (state.visitingPoiId === v.poi_id || v.status === "visiting");
         const effNow = getEffectiveNow();
-        const isToday = effNow.dayIdx === day.day_idx;
+        const isToday = effNow.phase === "during" && effNow.dayIdx === day.day_idx;
         let driftChip = "";
         let isDriftWarn = false;
         if (isToday && isVisiting && effNow.timeMin > v.depart_min + 2) {
@@ -878,25 +878,51 @@ function getEffectiveNow() {
     const dVal = Math.max(1, parseInt($("inp-sim-day").value, 10) || 1);
     const tStr = ($("inp-sim-time").value || "11:00").trim();
     const [hh, mm] = tStr.split(":").map((x) => parseInt(x, 10) || 0);
-    return { dayIdx: dVal - 1, timeMin: hh * 60 + mm, timeStr: tStr, isSim: true };
+    return { dayIdx: dVal - 1, rawDiff: dVal - 1, phase: "during", timeMin: hh * 60 + mm, timeStr: tStr, isSim: true };
   }
   const now = new Date();
+  let startIso = null;
+  if (state.solution && state.solution.days && state.solution.days.length) {
+    const d0 = state.solution.days[0];
+    if (d0.day_date_iso) {
+      startIso = d0.day_date_iso;
+    } else if (d0.day_date && d0.day_date.includes("/")) {
+      const [dd, mm, yyyy] = d0.day_date.split("/");
+      if (yyyy && mm && dd) startIso = `${yyyy}-${mm.padStart(2, "0")}-${dd.padStart(2, "0")}`;
+    }
+  }
+  if (!startIso && $("inp-start-date") && $("inp-start-date").value) {
+    startIso = $("inp-start-date").value;
+  }
+
+  let rawDiff = 0;
   let dayIdx = 0;
-  if ($("inp-start-date") && $("inp-start-date").value) {
-    const startD = new Date($("inp-start-date").value + "T00:00:00");
+  let phase = "during";
+  if (startIso) {
+    const startD = new Date(startIso + "T00:00:00");
     const todayD = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const diff = Math.round((todayD - startD) / 86400000);
-    const maxD = state.solution ? state.solution.days.length - 1 : 0;
-    dayIdx = Math.max(0, Math.min(maxD, diff));
+    rawDiff = Math.round((todayD - startD) / 86400000);
+    const maxD = state.solution && state.solution.days ? state.solution.days.length - 1 : 0;
+    if (rawDiff < 0) {
+      phase = "before";
+      dayIdx = -1;
+    } else if (rawDiff > maxD) {
+      phase = "after";
+      dayIdx = maxD + 1;
+    } else {
+      phase = "during";
+      dayIdx = rawDiff;
+    }
   }
   const hh = String(now.getHours()).padStart(2, "0");
   const mm = String(now.getMinutes()).padStart(2, "0");
-  return { dayIdx, timeMin: now.getHours() * 60 + now.getMinutes(), timeStr: `${hh}:${mm}`, isSim: false };
+  return { dayIdx, rawDiff, phase, timeMin: now.getHours() * 60 + now.getMinutes(), timeStr: `${hh}:${mm}`, isSim: false };
 }
 
 function handleGpsGeofence(lat, lon) {
   if (!state.solution) return;
   const eff = getEffectiveNow();
+  if (eff.phase !== "during") return;
   const day = state.solution.days[eff.dayIdx];
   if (!day) return;
 
@@ -959,7 +985,6 @@ function checkScheduleDrift() {
   }
 
   const eff = getEffectiveNow();
-  const day = state.solution.days[eff.dayIdx];
   const visitingObj =
     state.visitingPoiId !== null
       ? state.solution.days.flatMap((d) => d.visits).find((v) => v.poi_id === state.visitingPoiId)
@@ -967,6 +992,23 @@ function checkScheduleDrift() {
 
   if (elDone) elDone.textContent = `${state.visitedPoiIds.size} điểm`;
   if (elVis) elVis.textContent = visitingObj ? visitingObj.poi_name : "Chưa check-in";
+
+  if (eff.phase === "before") {
+    const daysLeft = Math.abs(eff.rawDiff);
+    const startDateLabel = state.solution.days[0] ? state.solution.days[0].day_date : "";
+    if (elStat) {
+      elStat.textContent = `🗓️ Chuyến đi chưa bắt đầu (còn ${daysLeft} ngày — khởi hành ${startDateLabel})`;
+    }
+    if (banner) banner.classList.add("hidden");
+    return;
+  }
+  if (eff.phase === "after") {
+    if (elStat) elStat.textContent = "🏁 Chuyến đi đã kết thúc";
+    if (banner) banner.classList.add("hidden");
+    return;
+  }
+
+  const day = state.solution.days[eff.dayIdx];
 
   if (!day || !day.visits.length) {
     if (elStat) elStat.textContent = "🟢 Đúng tiến độ";
