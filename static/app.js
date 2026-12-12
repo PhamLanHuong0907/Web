@@ -526,7 +526,7 @@ function renderSolution(sol) {
     } else {
       day.visits.forEach((v, idx) => {
         const wCls = v.avg_weather >= 0.8 ? "w-good" : v.avg_weather >= 0.55 ? "w-mid" : "w-bad";
-        const wIcon = v.avg_weather >= 0.8 ? "☀️" : v.avg_weather >= 0.55 ? "⛅" : "🌧️";
+        const wIcon = getWeatherIcon(v.weather_desc, v.weather_rain_mm_h, v.avg_weather, v.weather_main);
         const navOrigin =
           state.gpsLat !== null ? `${state.gpsLat},${state.gpsLon}` : `${sol.depot.lat},${sol.depot.lon}`;
         const gNavUrl = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(navOrigin)}&destination=${v.lat},${v.lon}&travelmode=driving`;
@@ -663,15 +663,48 @@ function refreshRightPanels() {
   }
 }
 
+function getWeatherIcon(desc, rainMmH, wVal, weatherMain) {
+  const txt = ((desc || "") + " " + (weatherMain || "")).toLowerCase();
+  const rain = Number(rainMmH || 0);
+  if (txt.includes("thunder") || txt.includes("dông") || txt.includes("bão") || txt.includes("storm") || rain >= 10) {
+    return "⛈️";
+  }
+  if (rain >= 5 || txt.includes("mưa to") || txt.includes("mưa lớn") || txt.includes("heavy rain")) {
+    return "⛈️";
+  }
+  if (rain > 0.1 || txt.includes("rain") || txt.includes("drizzle") || txt.includes("mưa") || txt.includes("phùn")) {
+    return "🌧️";
+  }
+  if (txt.includes("fog") || txt.includes("mist") || txt.includes("haze") || txt.includes("sương")) {
+    return "🌫️";
+  }
+  if (
+    txt.includes("u ám") ||
+    txt.includes("mây đen") ||
+    txt.includes("overcast") ||
+    txt.includes("nhiều mây") ||
+    txt.includes("broken clouds")
+  ) {
+    return "☁️";
+  }
+  if (txt.includes("cloud") || txt.includes("mây")) {
+    return "⛅";
+  }
+  if (txt.includes("clear") || txt.includes("quang") || txt.includes("nắng")) {
+    return "☀️";
+  }
+  return (wVal ?? 1.0) >= 0.8 ? "☀️" : (wVal ?? 1.0) >= 0.55 ? "⛅" : "🌧️";
+}
+
 function _renderSlotsStrip(slots) {
   return (slots || [])
     .map((sl) => {
       const wv = sl.w_val ?? 1.0;
       const cls = wv >= 0.8 ? "wf-slot-good" : wv >= 0.55 ? "wf-slot-mid" : "wf-slot-bad";
       const activeCls = sl.is_visit_slot ? " wf-slot-active" : "";
-      const icon = sl.rain_mm_h >= 5 ? "⛈️" : sl.rain_mm_h > 0.2 ? "🌧️" : wv >= 0.8 ? "☀️" : "⛅";
+      const icon = getWeatherIcon(sl.weather_desc, sl.rain_mm_h, wv, sl.weather_main);
       return `
-        <div class="wf-slot ${cls}${activeCls}">
+        <div class="wf-slot ${cls}${activeCls}" title="${sl.weather_desc || ""}">
           <div class="wf-time">${sl.time_str}${sl.is_visit_slot ? " ★" : ""}</div>
           <div class="wf-icon">${icon}</div>
           <div class="wf-temp">${sl.temp_c !== null ? sl.temp_c + "°C" : "—"}</div>
@@ -711,7 +744,7 @@ function renderScheduleWeather(days) {
       const card = document.createElement("div");
       card.className = "wf-area-card";
       const wCls = v.avg_weather >= 0.8 ? "w-good" : v.avg_weather >= 0.55 ? "w-mid" : "w-bad";
-      const wIcon = v.visit_rain_mm_h >= 5 ? "⛈️" : v.visit_rain_mm_h > 0.2 ? "🌧️" : v.avg_weather >= 0.8 ? "☀️" : "⛅";
+      const wIcon = getWeatherIcon(v.visit_desc, v.visit_rain_mm_h, v.avg_weather, v.visit_weather_main);
       card.innerHTML = `
         <div class="wf-area-head">
           <span><strong style="color:${color};">#${v.order}</strong> ${v.poi_name} <span class="badge badge-${v.environment}">${v.environment}</span></span>
@@ -1301,8 +1334,9 @@ function startLiveClock() {
 function renderLiveWeatherCard(lw) {
   const box = $("live-weather-box");
   if (!box || !lw) return;
+  const lwIcon = getWeatherIcon(lw.weather_desc, lw.rain_mm_h, 1.0, lw.weather_main);
   box.innerHTML = `
-    <div><strong>Trạng thái:</strong> ${lw.weather_desc} (${lw.weather_main})</div>
+    <div><strong>Trạng thái:</strong> ${lwIcon} ${lw.weather_desc} (${lw.weather_main})</div>
     <div><strong>Nhiệt độ:</strong> ${lw.temp_c}°C (Cảm giác ${lw.feels_like_c}°C) · <strong>Ẩm:</strong> ${lw.humidity}%</div>
     <div><strong>Mưa:</strong> ${lw.rain_mm_h} mm/h · <strong>Gió:</strong> ${lw.wind_ms} m/s</div>
     <div class="muted-xs">Nguồn: ${lw.source} · Lúc ${lw.fetched_at}</div>
