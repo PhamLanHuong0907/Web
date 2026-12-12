@@ -1043,6 +1043,9 @@ async function checkAndPromptDynamicUpdate(isAuto = false) {
     return;
   }
   const useSim = $("chk-sim-time") && $("chk-sim-time").checked;
+  const nowLocal = new Date();
+  const clientDateIso = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, "0")}-${String(nowLocal.getDate()).padStart(2, "0")}`;
+  const clientTimeMin = nowLocal.getHours() * 60 + nowLocal.getMinutes();
   const payload = {
     gps_lat: state.gpsLat,
     gps_lon: state.gpsLon,
@@ -1052,6 +1055,8 @@ async function checkAndPromptDynamicUpdate(isAuto = false) {
     skipped_poi_ids: Array.from(state.skippedPoiIds),
     sim_time_str: useSim ? ($("inp-sim-time").value || null) : null,
     sim_day_idx: useSim ? Math.max(0, (parseInt($("inp-sim-day").value, 10) || 1) - 1) : null,
+    client_date: clientDateIso,
+    client_time_min: clientTimeMin,
   };
 
   try {
@@ -1470,6 +1475,9 @@ async function runPlanPA3() {
 
   setLoading(true, "Đang lấy dữ liệu đường đi, dự báo thời tiết theo giờ và tối ưu bằng PA3 (ALNS + ALS)...");
   try {
+    const nowLocal = new Date();
+    const clientDateIso = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, "0")}-${String(nowLocal.getDate()).padStart(2, "0")}`;
+    const clientTimeMin = nowLocal.getHours() * 60 + nowLocal.getMinutes();
     const payload = {
       depot: state.depot,
       end_depot: state.useDiffEndDepot && state.endDepot ? state.endDepot : null,
@@ -1483,6 +1491,8 @@ async function runPlanPA3() {
       lambda_2: parseFloat($("inp-l2").value) || 0.3,
       lambda_3: parseFloat($("inp-l3").value) || 0.2,
       time_limit_sec: parseFloat($("inp-time-limit").value) || 4.0,
+      client_date: clientDateIso,
+      client_time_min: clientTimeMin,
     };
 
     const resp = await fetch("/api/plan", {
@@ -1521,6 +1531,9 @@ async function runDynamicPA5(isAuto = false, reoptMode = "full_gps", anchorNextP
   }
   try {
     const useSim = $("chk-sim-time") && $("chk-sim-time").checked;
+    const nowLocal = new Date();
+    const clientDateIso = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, "0")}-${String(nowLocal.getDate()).padStart(2, "0")}`;
+    const clientTimeMin = nowLocal.getHours() * 60 + nowLocal.getMinutes();
     const payload = {
       gps_lat: state.gpsLat,
       gps_lon: state.gpsLon,
@@ -1533,6 +1546,8 @@ async function runDynamicPA5(isAuto = false, reoptMode = "full_gps", anchorNextP
       sim_day_idx: useSim ? Math.max(0, (parseInt($("inp-sim-day").value, 10) || 1) - 1) : null,
       reopt_mode: reoptMode,
       anchor_next_poi_id: anchorNextPoiId,
+      client_date: clientDateIso,
+      client_time_min: clientTimeMin,
     };
 
     const resp = await fetch("/api/dynamic-update", {

@@ -10,7 +10,14 @@ from __future__ import annotations
 
 import copy
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+
+VN_TZ = timezone(timedelta(hours=7))
+
+
+def _now_vn() -> datetime:
+    """Trả về giờ hiện tại theo múi giờ Việt Nam (UTC+7), tránh lệch giờ UTC trên Vercel."""
+    return datetime.now(VN_TZ)
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -110,6 +117,8 @@ class PlanRequest(BaseModel):
     time_limit_sec: float = web_cfg.DEFAULT_TIME_LIMIT_SEC
     allow_delayed_start: bool = True
     strict_close: bool = True
+    client_date: Optional[str] = None
+    client_time_min: Optional[float] = None
 
 
 class PoiWeatherRequest(BaseModel):
@@ -132,6 +141,8 @@ class DynamicUpdateRequest(BaseModel):
     sim_day_idx: Optional[int] = None             # Tùy chọn ngày mô phỏng 0..K-1 (mặc định None = ngày thực)
     reopt_mode: str = "full_gps"                  # "full_gps" (Có - tính lại toàn bộ từ GPS) | "keep_next" (Không - giữ điểm sắp tới, tính lại giờ & điểm sau)
     anchor_next_poi_id: Optional[int] = None      # POI sắp tới cần giữ cố định khi reopt_mode == "keep_next"
+    client_date: Optional[str] = None             # Ngày thực tế trên trình duyệt người dùng "YYYY-MM-DD"
+    client_time_min: Optional[float] = None       # Giờ thực tế trên trình duyệt (phút từ 00:00)
 
 
 def _fetch_live_weather_owm_or_openmeteo(lat: float, lon: float) -> Dict[str, Any]:
@@ -171,7 +182,7 @@ def _fetch_live_weather_owm_or_openmeteo(lat: float, lon: float) -> Dict[str, An
                 "weather_main": w_arr[0].get("main", "Clear"),
                 "weather_desc": w_arr[0].get("description", "Ổn định"),
                 "source": "OpenWeatherMap (Live)",
-                "fetched_at": datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
+                "fetched_at": _now_vn().strftime("%H:%M:%S %d/%m/%Y"),
             }
         except Exception:
             pass
@@ -208,7 +219,7 @@ def _fetch_live_weather_owm_or_openmeteo(lat: float, lon: float) -> Dict[str, An
             "weather_main": w_main,
             "weather_desc": w_desc,
             "source": "Open-Meteo (Live — chưa có OWM Key)",
-            "fetched_at": datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
+            "fetched_at": _now_vn().strftime("%H:%M:%S %d/%m/%Y"),
         }
     except Exception:
         return {
@@ -221,7 +232,7 @@ def _fetch_live_weather_owm_or_openmeteo(lat: float, lon: float) -> Dict[str, An
             "weather_main": "Clear",
             "weather_desc": "Ngoại tuyến (mặc định ổn định)",
             "source": "Offline Fallback",
-            "fetched_at": datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
+            "fetched_at": _now_vn().strftime("%H:%M:%S %d/%m/%Y"),
         }
 
 
@@ -825,9 +836,14 @@ def create_plan(req: PlanRequest):
     except ValueError:
         raise HTTPException(status_code=400, detail="Định dạng ngày không hợp lệ (YYYY-MM-DD).")
 
-    today = date.today()
-    now_dt = datetime.now()
-    real_now_min = now_dt.hour * 60.0 + now_dt.minute
+    now_dt = _now_vn()
+    today = now_dt.date()
+    if req.client_date:
+        try:
+            today = date.fromisoformat(req.client_date)
+        except ValueError:
+            pass
+    real_now_min = float(req.client_time_min) if req.client_time_min is not None else float(now_dt.hour * 60 + now_dt.minute)
 
     # Không cho phép lập lịch trình cho ngày trong quá khứ
     if s_date < today:
@@ -972,10 +988,16 @@ def check_live_alerts(req: DynamicUpdateRequest):
     live_weather = _fetch_live_weather_owm_or_openmeteo(q_lat, q_lon)
     event_label, is_adverse = _classify_live_weather(live_weather)
 
-    now_dt = datetime.now()
-    delta_days = (now_dt.date() - inst.config.start_date).days
+    now_dt = _now_vn()
+    today_d = now_dt.date()
+    if req.client_date:
+        try:
+            today_d = date.fromisoformat(req.client_date)
+        except ValueError:
+            pass
+    delta_days = (today_d - inst.config.start_date).days
     cur_day_idx = max(0, min(inst.config.num_days - 1, int(req.sim_day_idx))) if req.sim_day_idx is not None else max(0, min(inst.config.num_days - 1, delta_days))
-    real_now_min = now_dt.hour * 60.0 + now_dt.minute
+    real_now_min = float(req.client_time_min) if req.client_time_min is not None else float(now_dt.hour * 60 + now_dt.minute)
     if req.sim_time_str:
         try:
             hh, mm = req.sim_time_str.strip().split(":")
@@ -1054,15 +1076,21 @@ def dynamic_update(req: DynamicUpdateRequest):
             detail="Chưa có lịch trình nền. Vui lòng tạo lịch trình (PA3) trước khi cập nhật động (PA5).",
         )
 
-    # 1. Xác định Ngày & Giờ hiện tại (tự động từ đồng hồ hệ thống, hoặc giờ mô phỏng nếu người dùng bật test vỡ kế hoạch)
-    now_dt = datetime.now()
-    delta_days = (now_dt.date() - inst.config.start_date).days
+    # 1. Xác định Ngày & Giờ hiện tại (ưu tiên giờ trình duyệt / UTC+7 Việt Nam, hoặc giờ mô phỏng nếu bật test)
+    now_dt = _now_vn()
+    today_d = now_dt.date()
+    if req.client_date:
+        try:
+            today_d = date.fromisoformat(req.client_date)
+        except ValueError:
+            pass
+    delta_days = (today_d - inst.config.start_date).days
     if req.sim_day_idx is not None:
         cur_day_idx = max(0, min(inst.config.num_days - 1, int(req.sim_day_idx)))
     else:
         cur_day_idx = max(0, min(inst.config.num_days - 1, delta_days))
 
-    real_now_min = now_dt.hour * 60.0 + now_dt.minute
+    real_now_min = float(req.client_time_min) if req.client_time_min is not None else float(now_dt.hour * 60 + now_dt.minute)
     if req.sim_time_str:
         try:
             parts = req.sim_time_str.strip().split(":")
