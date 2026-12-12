@@ -672,8 +672,11 @@ function getWeatherIcon(desc, rainMmH, wVal, weatherMain) {
   if (rain >= 5 || txt.includes("mưa to") || txt.includes("mưa lớn") || txt.includes("heavy rain")) {
     return "⛈️";
   }
-  if (rain > 0.1 || txt.includes("rain") || txt.includes("drizzle") || txt.includes("mưa") || txt.includes("phùn")) {
+  if (rain >= 0.5) {
     return "🌧️";
+  }
+  if (rain > 0.0 || txt.includes("rain") || txt.includes("drizzle") || txt.includes("mưa") || txt.includes("phùn")) {
+    return "🌦️";
   }
   if (txt.includes("fog") || txt.includes("mist") || txt.includes("haze") || txt.includes("sương")) {
     return "🌫️";
@@ -708,7 +711,7 @@ function _renderSlotsStrip(slots) {
           <div class="wf-time">${sl.time_str}${sl.is_visit_slot ? " ★" : ""}</div>
           <div class="wf-icon">${icon}</div>
           <div class="wf-temp">${sl.temp_c !== null ? sl.temp_c + "°C" : "—"}</div>
-          <div class="wf-sub">🌧 ${sl.rain_mm_h} mm/h</div>
+          <div class="wf-sub">🌧 ${Number(sl.rain_mm_h || 0).toFixed(2)} mm/h</div>
           <div class="wf-sub">💨 ${sl.wind_ms !== null ? sl.wind_ms : "—"} m/s</div>
           <div class="wf-sub"><strong>W=${wv.toFixed(2)}</strong></div>
         </div>
@@ -753,7 +756,7 @@ function renderScheduleWeather(days) {
         <div class="wf-visit-summary">
           <span class="w-chip ${wCls}">${wIcon} Khi tham quan: W = ${v.avg_weather.toFixed(2)}</span>
           <span>🌡 ${v.visit_temp_c !== null ? v.visit_temp_c + "°C" : "—"}</span>
-          <span>🌧 ${v.visit_rain_mm_h} mm/h</span>
+          <span>🌧 ${Number(v.visit_rain_mm_h || 0).toFixed(2)} mm/h</span>
           <span>💨 ${v.visit_wind_ms !== null ? v.visit_wind_ms + " m/s" : "—"}</span>
           <span class="muted-xs">(${v.visit_desc})</span>
         </div>
@@ -1338,7 +1341,7 @@ function renderLiveWeatherCard(lw) {
   box.innerHTML = `
     <div><strong>Trạng thái:</strong> ${lwIcon} ${lw.weather_desc} (${lw.weather_main})</div>
     <div><strong>Nhiệt độ:</strong> ${lw.temp_c}°C (Cảm giác ${lw.feels_like_c}°C) · <strong>Ẩm:</strong> ${lw.humidity}%</div>
-    <div><strong>Mưa:</strong> ${lw.rain_mm_h} mm/h · <strong>Gió:</strong> ${lw.wind_ms} m/s</div>
+    <div><strong>Mưa:</strong> ${Number(lw.rain_mm_h || 0).toFixed(2)} mm/h · <strong>Gió:</strong> ${lw.wind_ms} m/s</div>
     <div class="muted-xs">Nguồn: ${lw.source} · Lúc ${lw.fetched_at}</div>
   `;
 }
