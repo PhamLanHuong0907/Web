@@ -434,6 +434,12 @@ function renderSolution(sol) {
     const d = sol.diff_info;
     const dr = d.drift_report || {};
     let driftLine = "";
+    const modeTag =
+      dr.reopt_mode === "keep_next" && dr.anchored_next_poi
+        ? `🚗 <strong>Chế độ giữ điểm sắp tới (${dr.anchored_next_poi})</strong> — đã cập nhật giờ đến, thời lượng &amp; các điểm phía sau`
+        : dr.reopt_mode === "full_gps"
+        ? `🛰 <strong>Chế độ tính lại toàn bộ theo GPS hiện tại</strong>`
+        : "";
     if (dr.drift_type === "overstay") {
       driftLine = `⚠️ <strong>Xử lý chơi lố giờ (+${dr.drift_min}p tại ${dr.drift_poi_name || "POI"})</strong> · Tiếp nối từ ${dr.resume_time_str}`;
     } else if (dr.drift_type === "late_arrival") {
@@ -450,6 +456,7 @@ function renderSolution(sol) {
     banner.innerHTML = `
       <div>
         <strong>⚡ Đã tái tối ưu động (PA5):</strong> ${d.event_summary} · Khóa cứng <strong>${d.locked_count}</strong> điểm đã đi.
+        ${modeTag ? "<br/>" + modeTag : ""}
         ${driftLine ? "<br/>" + driftLine + reschedTxt : ""}
         <br/>${remTxt}${addTxt ? " · " + addTxt : ""}
       </div>
@@ -932,18 +939,29 @@ function checkScheduleDrift() {
 
   let alertHtml = "";
   let severe = false;
+  let anchorIdForKeep = null;
 
   if (visitingObj && eff.timeMin > visitingObj.depart_min + 2) {
     const overM = Math.round(eff.timeMin - visitingObj.depart_min);
     severe = overM >= 15;
+    const nextAfter = day.visits.find(
+      (v) => !state.visitedPoiIds.has(v.poi_id) && v.poi_id !== state.visitingPoiId
+    );
+    anchorIdForKeep = nextAfter ? nextAfter.poi_id : null;
     if (elStat) elStat.textContent = `🟠 Lố giờ rời +${overM}p tại ${visitingObj.poi_name}`;
     alertHtml = `
       <div>
-        <strong>⚠️ Vỡ kế hoạch (Chơi lố giờ +${overM} phút):</strong>
-        Bạn vẫn đang ở <b>${visitingObj.poi_name}</b> (lịch rời ${visitingObj.depart_str}, hiện tại ${eff.timeStr}).
-        Bấm cập nhật để PA5 tự co thời lượng hoặc dời điểm sau sang ngày kế tiếp!
+        <strong>⚠️ Vị trí / Thời gian chưa khớp lịch trình (Lố giờ +${overM} phút):</strong>
+        Bạn vẫn đang ở <b>${visitingObj.poi_name}</b> (lịch rời ${visitingObj.depart_str}, hiện tại ${eff.timeStr}). Bạn có muốn tính lại toàn bộ lịch trình còn lại không?
       </div>
-      <button class="btn btn-sm btn-accent" id="btn-drift-reopt">⚡ Tái tối ưu PA5 ngay</button>
+      <div class="drift-actions">
+        <button class="btn btn-sm btn-accent" id="btn-drift-yes">✅ Có — Tính lại toàn bộ</button>
+        ${
+          nextAfter
+            ? `<button class="btn btn-sm btn-primary" id="btn-drift-no">🚗 Không — Giữ "${nextAfter.poi_name}", đẩy giờ điểm sau</button>`
+            : ""
+        }
+      </div>
     `;
   } else {
     const nextPending = day.visits.find(
@@ -961,14 +979,17 @@ function checkScheduleDrift() {
       if (etaMin > nextPending.start_min + 5 || eff.timeMin >= nextPending.start_min + 2) {
         const lateM = Math.round(Math.max(etaMin - nextPending.start_min, eff.timeMin - nextPending.start_min));
         severe = lateM >= 15;
+        anchorIdForKeep = nextPending.poi_id;
         if (elStat) elStat.textContent = `🔴 Trễ giờ đến +${lateM}p tới ${nextPending.poi_name}`;
         alertHtml = `
           <div>
-            <strong>⚠️ Vỡ kế hoạch (Đến muộn ~${lateM} phút):</strong>
-            Lịch đến <b>${nextPending.poi_name}</b> lúc ${nextPending.start_str}, hiện tại ${eff.timeStr} bạn vẫn chưa tới${distNote}.
-            PA5 có thể định tuyến lại trực tiếp từ vị trí GPS hiện tại!
+            <strong>⚠️ Vị trí hiện tại chưa khớp với lịch trình (Trễ ~${lateM} phút):</strong>
+            Lịch <b>${nextPending.start_str}</b> đến <b>${nextPending.poi_name}</b>, nhưng lúc ${eff.timeStr} bạn vẫn chưa tới${distNote}. Bạn có muốn cập nhật lại toàn bộ theo GPS không?
           </div>
-          <button class="btn btn-sm btn-accent" id="btn-drift-reopt">⚡ Cập nhật từ GPS (PA5)</button>
+          <div class="drift-actions">
+            <button class="btn btn-sm btn-accent" id="btn-drift-yes">✅ Có — Tính lại toàn bộ từ GPS</button>
+            <button class="btn btn-sm btn-primary" id="btn-drift-no">🚗 Không — Đang tới "${nextPending.poi_name}" (tính lại giờ &amp; điểm sau)</button>
+          </div>
         `;
       } else {
         if (elStat) elStat.textContent = `🟢 Đúng tiến độ (tiếp theo: ${nextPending.poi_name} lúc ${nextPending.start_str})`;
@@ -982,10 +1003,113 @@ function checkScheduleDrift() {
     banner.innerHTML = alertHtml;
     banner.classList.toggle("drift-severe", severe);
     banner.classList.remove("hidden");
-    const btn = $("btn-drift-reopt");
-    if (btn) btn.onclick = () => runDynamicPA5(false);
+    const btnYes = $("btn-drift-yes");
+    if (btnYes) btnYes.onclick = () => runDynamicPA5(false, "full_gps", null);
+    const btnNo = $("btn-drift-no");
+    if (btnNo) btnNo.onclick = () => runDynamicPA5(false, "keep_next", anchorIdForKeep);
   } else if (banner) {
     banner.classList.add("hidden");
+  }
+}
+
+function showDynamicConfirmModal({ title, bodyHtml, yesLabel, noLabel, onYes, onNo }) {
+  const modal = $("confirm-modal");
+  $("confirm-modal-title").textContent = title;
+  $("confirm-modal-body").innerHTML = bodyHtml;
+  const btnYes = $("btn-confirm-yes");
+  const btnNo = $("btn-confirm-no");
+  const btnCancel = $("btn-confirm-cancel");
+
+  btnYes.textContent = yesLabel || "✅ Có — Tính lại toàn bộ theo GPS";
+  btnNo.textContent = noLabel || "🚗 Không — Giữ điểm gần nhất, tính lại giờ & điểm sau";
+  btnNo.classList.toggle("hidden", !onNo);
+
+  const close = () => modal.classList.add("hidden");
+  btnYes.onclick = () => {
+    close();
+    if (onYes) onYes();
+  };
+  btnNo.onclick = () => {
+    close();
+    if (onNo) onNo();
+  };
+  btnCancel.onclick = close;
+  modal.classList.remove("hidden");
+}
+
+async function checkAndPromptDynamicUpdate(isAuto = false) {
+  if (!state.solution) {
+    if (!isAuto) showToast("Hãy bấm '✨ Lập lịch tối ưu (PA3)' trước rồi mới kiểm tra PA5!", 4000);
+    return;
+  }
+  const useSim = $("chk-sim-time") && $("chk-sim-time").checked;
+  const payload = {
+    gps_lat: state.gpsLat,
+    gps_lon: state.gpsLon,
+    auto_trigger: Boolean(isAuto),
+    visited_poi_ids: Array.from(state.visitedPoiIds),
+    visiting_poi_id: state.visitingPoiId,
+    skipped_poi_ids: Array.from(state.skippedPoiIds),
+    sim_time_str: useSim ? ($("inp-sim-time").value || null) : null,
+    sim_day_idx: useSim ? Math.max(0, (parseInt($("inp-sim-day").value, 10) || 1) - 1) : null,
+  };
+
+  try {
+    const resp = await fetch("/api/check-alerts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const info = await resp.json();
+    if (info.live_weather) renderLiveWeatherCard(info.live_weather);
+
+    if (info.gps_mismatch) {
+      const poiName = info.mismatch_poi_name || "điểm sắp tới";
+      const weatherNote = info.weather_changed
+        ? `<br/><br/>🌧️ <strong>Đồng thời thời tiết có biến động:</strong> ${info.weather_event} (${info.live_weather.rain_mm_h} mm/h, gió ${info.live_weather.wind_ms} m/s).`
+        : "";
+      showDynamicConfirmModal({
+        title: "⚠️ Vị trí hiện tại chưa khớp với lịch trình",
+        bodyHtml: `
+          <div>${info.mismatch_detail}${weatherNote}</div>
+          <div style="margin-top:10px;"><strong>Bạn có muốn cập nhật lại toàn bộ lịch trình theo vị trí GPS hiện tại không?</strong></div>
+          <ul style="margin:6px 0 0 18px;font-size:12.5px;color:#475569;">
+            <li><strong>Chọn Có:</strong> PA5 tính lại toàn bộ lịch trình còn lại dựa theo tọa độ GPS và giờ hiện tại.</li>
+            <li><strong>Chọn Không:</strong> Hiểu là bạn đang tới <b>${poiName}</b> — hệ thống giữ điểm này, cập nhật lại giờ đến, thời lượng lưu trú và tính lại các điểm phía sau.</li>
+          </ul>
+        `,
+        yesLabel: "✅ Có — Tính lại toàn bộ theo GPS",
+        noLabel: `🚗 Không — Giữ "${poiName}", tính lại giờ & điểm sau`,
+        onYes: () => runDynamicPA5(false, "full_gps", null),
+        onNo: () => runDynamicPA5(false, "keep_next", info.mismatch_poi_id),
+      });
+      return;
+    }
+
+    if (info.weather_changed) {
+      const eff = getEffectiveNow();
+      const day = state.solution.days[eff.dayIdx];
+      const nextV = day ? day.visits.find((v) => !state.visitedPoiIds.has(v.poi_id) && v.poi_id !== state.visitingPoiId) : null;
+      showDynamicConfirmModal({
+        title: "🌧️ Thời tiết có sự thay đổi",
+        bodyHtml: `
+          <div>Thời tiết thực tế tại vị trí của bạn đang là <strong>${info.weather_event}</strong> (${info.live_weather.temp_c}°C, mưa ${info.live_weather.rain_mm_h} mm/h, gió ${info.live_weather.wind_ms} m/s).</div>
+          <div style="margin-top:10px;"><strong>Bạn có muốn PA5 cập nhật lại lịch trình để tránh thời tiết xấu không?</strong></div>
+        `,
+        yesLabel: "✅ Có — Cập nhật toàn bộ phần còn lại (PA5)",
+        noLabel: nextV ? `🚗 Không — Giữ "${nextV.poi_name}", chỉ tính lại phía sau` : null,
+        onYes: () => runDynamicPA5(false, "full_gps", null),
+        onNo: nextV ? () => runDynamicPA5(false, "keep_next", nextV.poi_id) : null,
+      });
+      return;
+    }
+
+    // Nếu không có biến động bất thường:
+    if (!isAuto) {
+      runDynamicPA5(false, "full_gps", null);
+    }
+  } catch (err) {
+    if (!isAuto) runDynamicPA5(false, "full_gps", null);
   }
 }
 
@@ -1042,7 +1166,7 @@ function toggleLiveGps() {
           haversineMeters(state.lastSyncedGps.lat, state.lastSyncedGps.lon, lat, lon) >= 300;
         if (moved) {
           state.lastSyncedGps = { lat, lon };
-          runDynamicPA5(true);
+          checkAndPromptDynamicUpdate(true);
         }
       }
     },
@@ -1193,7 +1317,7 @@ function setupAutoSyncTimer() {
   const ms = parseInt($("sel-auto-interval").value, 10) || 300000;
   state.autoSyncTimer = setInterval(() => {
     if (state.solution) {
-      runDynamicPA5(true);
+      checkAndPromptDynamicUpdate(true);
     }
   }, ms);
   showToast(`Đã bật tự động kiểm tra thời tiết & cập nhật PA5 mỗi ${Math.round(ms / 60000)} phút!`);
@@ -1382,14 +1506,18 @@ async function runPlanPA3() {
   }
 }
 
-async function runDynamicPA5(isAuto = false) {
+async function runDynamicPA5(isAuto = false, reoptMode = "full_gps", anchorNextPoiId = null) {
   if (!state.solution) {
     if (!isAuto) showToast("Hãy bấm '✨ Lập lịch tối ưu (PA3)' trước rồi mới làm mới PA5!", 4000);
     return;
   }
 
   if (!isAuto) {
-    setLoading(true, "Đang tải thời tiết trực tuyến (OpenWeatherMap) & tái tối ưu hành trình bằng PA5...");
+    const modeDesc =
+      reoptMode === "keep_next"
+        ? "Đang giữ điểm sắp tới, tính lại giờ đến, thời lượng lưu trú & các điểm phía sau (PA5)..."
+        : "Đang tải thời tiết trực tuyến & tính lại toàn bộ lịch trình còn lại theo GPS (PA5)...";
+    setLoading(true, modeDesc);
   }
   try {
     const useSim = $("chk-sim-time") && $("chk-sim-time").checked;
@@ -1403,6 +1531,8 @@ async function runDynamicPA5(isAuto = false) {
       skipped_poi_ids: Array.from(state.skippedPoiIds),
       sim_time_str: useSim ? ($("inp-sim-time").value || null) : null,
       sim_day_idx: useSim ? Math.max(0, (parseInt($("inp-sim-day").value, 10) || 1) - 1) : null,
+      reopt_mode: reoptMode,
+      anchor_next_poi_id: anchorNextPoiId,
     };
 
     const resp = await fetch("/api/dynamic-update", {
@@ -1449,7 +1579,7 @@ function bindEvents() {
 
   $("sel-preset").addEventListener("change", (e) => loadPreset(e.target.value));
   $("btn-plan-main").addEventListener("click", runPlanPA3);
-  $("btn-dynamic-update").addEventListener("click", () => runDynamicPA5(false));
+  $("btn-dynamic-update").addEventListener("click", () => checkAndPromptDynamicUpdate(false));
   $("chk-auto-sync").addEventListener("change", setupAutoSyncTimer);
   $("sel-auto-interval").addEventListener("change", () => {
     if ($("chk-auto-sync").checked) setupAutoSyncTimer();

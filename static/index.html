@@ -321,6 +321,19 @@
     </section>
   </main>
 
+  <!-- INTERACTIVE DYNAMIC UPDATE CONFIRMATION MODAL -->
+  <div id="confirm-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div id="confirm-modal-title" class="modal-title">⚠️ Cảnh báo cập nhật lịch trình</div>
+      <div id="confirm-modal-body" class="modal-body"></div>
+      <div class="modal-actions">
+        <button id="btn-confirm-yes" class="btn btn-accent">✅ Có — Tính lại toàn bộ theo GPS</button>
+        <button id="btn-confirm-no" class="btn btn-primary">🚗 Không — Giữ điểm gần nhất, tính lại giờ &amp; điểm sau</button>
+        <button id="btn-confirm-cancel" class="btn btn-secondary">Đóng</button>
+      </div>
+    </div>
+  </div>
+
   <!-- LOADING OVERLAY -->
   <div id="loading-overlay" class="loading-overlay hidden">
     <div class="spinner-box">

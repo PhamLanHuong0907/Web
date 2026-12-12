@@ -130,6 +130,8 @@ class DynamicUpdateRequest(BaseModel):
     skipped_poi_ids: Optional[List[int]] = None   # Các POI bỏ qua (skipped)
     sim_time_str: Optional[str] = None            # Tùy chọn giờ mô phỏng "HH:MM" (mặc định None = đồng hồ thực)
     sim_day_idx: Optional[int] = None             # Tùy chọn ngày mô phỏng 0..K-1 (mặc định None = ngày thực)
+    reopt_mode: str = "full_gps"                  # "full_gps" (Có - tính lại toàn bộ từ GPS) | "keep_next" (Không - giữ điểm sắp tới, tính lại giờ & điểm sau)
+    anchor_next_poi_id: Optional[int] = None      # POI sắp tới cần giữ cố định khi reopt_mode == "keep_next"
 
 
 def _fetch_live_weather_owm_or_openmeteo(lat: float, lon: float) -> Dict[str, Any]:
@@ -954,6 +956,94 @@ def create_plan(req: PlanRequest):
     return _serialize_solution(inst, sol, weather_src, routing_src, end_depot=end_depot)
 
 
+@app.post("/api/check-alerts")
+def check_live_alerts(req: DynamicUpdateRequest):
+    """
+    Kiểm tra nhanh biến động thời tiết trực tuyến & độ lệch GPS so với lịch trình hiện tại
+    để giao diện hiện hộp thoại hỏi người dùng (Có / Không) trước khi chạy PA5.
+    """
+    inst: Optional[ProblemInstance] = SESSION_STATE.get("instance")
+    base_sol: Optional[Solution] = SESSION_STATE.get("active_solution") or SESSION_STATE.get("base_solution")
+    if inst is None or base_sol is None:
+        return {"has_alert": False, "weather_changed": False, "gps_mismatch": False}
+
+    q_lat = float(req.gps_lat) if req.gps_lat is not None else inst.depot.lat
+    q_lon = float(req.gps_lon) if req.gps_lon is not None else inst.depot.lon
+    live_weather = _fetch_live_weather_owm_or_openmeteo(q_lat, q_lon)
+    event_label, is_adverse = _classify_live_weather(live_weather)
+
+    now_dt = datetime.now()
+    delta_days = (now_dt.date() - inst.config.start_date).days
+    cur_day_idx = max(0, min(inst.config.num_days - 1, int(req.sim_day_idx))) if req.sim_day_idx is not None else max(0, min(inst.config.num_days - 1, delta_days))
+    real_now_min = now_dt.hour * 60.0 + now_dt.minute
+    if req.sim_time_str:
+        try:
+            hh, mm = req.sim_time_str.strip().split(":")
+            real_now_min = float(int(hh) * 60 + int(mm))
+        except Exception:
+            pass
+
+    visited_set = set(req.visited_poi_ids or [])
+    visiting_id = req.visiting_poi_id
+    day_visits = base_sol.days[cur_day_idx].visits if cur_day_idx < len(base_sol.days) else []
+
+    # Kiểm tra xem ngày hiện tại có POI Outdoor nào chưa đi sẽ bị ảnh hưởng bởi thời tiết xấu không
+    has_outdoor_remaining = any(
+        v.environment == "Outdoor" and v.poi_id not in visited_set
+        for v in day_visits
+    )
+    weather_changed = bool(is_adverse and has_outdoor_remaining)
+
+    # Kiểm tra GPS chưa khớp với lịch trình (Overstay hoặc Late Arrival)
+    gps_mismatch = False
+    mismatch_type = None
+    mismatch_poi_id = None
+    mismatch_poi_name = None
+    mismatch_detail = ""
+
+    if visiting_id is not None:
+        v_cur = next((v for v in day_visits if v.poi_id == visiting_id), None)
+        if v_cur and real_now_min > v_cur.depart_time + 2.0:
+            over_m = int(round(real_now_min - v_cur.depart_time))
+            gps_mismatch = True
+            mismatch_type = "overstay"
+            mismatch_poi_id = v_cur.poi_id
+            mismatch_poi_name = v_cur.poi_name
+            mismatch_detail = (
+                f"Theo lịch bạn rời {v_cur.poi_name} lúc {min_to_hhmm(v_cur.depart_time)}, "
+                f"hiện tại {min_to_hhmm(real_now_min)} đã lố +{over_m} phút."
+            )
+    else:
+        next_v = next((v for v in day_visits if v.poi_id not in visited_set), None)
+        if next_v is not None:
+            dist_km = api_services.haversine_km(q_lat, q_lon, inst.poi_map[next_v.poi_id].lat, inst.poi_map[next_v.poi_id].lon) if next_v.poi_id in inst.poi_map else 0.0
+            travel_m = int(round((dist_km * 1.28 / 28.0) * 60.0))
+            eta_m = real_now_min + travel_m
+            if dist_km > 0.25 and (eta_m > next_v.start_time + 5.0 or real_now_min >= next_v.start_time + 2.0):
+                late_m = int(round(max(eta_m - next_v.start_time, real_now_min - next_v.start_time)))
+                gps_mismatch = True
+                mismatch_type = "late_arrival"
+                mismatch_poi_id = next_v.poi_id
+                mismatch_poi_name = next_v.poi_name
+                mismatch_detail = (
+                    f"Theo lịch {min_to_hhmm(next_v.start_time)} đến {next_v.poi_name}, "
+                    f"nhưng lúc {min_to_hhmm(real_now_min)} bạn đang cách {dist_km:.1f} km (đi ~{travel_m}p, trễ ~{late_m}p)."
+                )
+
+    return {
+        "has_alert": weather_changed or gps_mismatch,
+        "weather_changed": weather_changed,
+        "weather_event": event_label,
+        "live_weather": live_weather,
+        "gps_mismatch": gps_mismatch,
+        "mismatch_type": mismatch_type,
+        "mismatch_poi_id": mismatch_poi_id,
+        "mismatch_poi_name": mismatch_poi_name,
+        "mismatch_detail": mismatch_detail,
+        "effective_time_str": min_to_hhmm(real_now_min),
+    }
+
+
 @app.post("/api/dynamic-update")
 def dynamic_update(req: DynamicUpdateRequest):
     inst: Optional[ProblemInstance] = SESSION_STATE.get("instance")
@@ -1064,6 +1154,8 @@ def dynamic_update(req: DynamicUpdateRequest):
         skipped_poi_ids=skipped_set if has_explicit_state else None,
         first_leg_time=first_leg_time,
         first_leg_dist=first_leg_dist,
+        reopt_mode=req.reopt_mode or "full_gps",
+        anchor_next_poi_id=req.anchor_next_poi_id,
     )
 
     drift_report = getattr(dyn_sol, "drift_report", {}) or {}

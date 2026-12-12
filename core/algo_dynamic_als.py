@@ -257,6 +257,8 @@ def solve(
     skipped_poi_ids: Optional[Set[int]] = None,
     first_leg_time: Optional[Dict[int, float]] = None,
     first_leg_dist: Optional[Dict[int, float]] = None,
+    reopt_mode: str = "full_gps",
+    anchor_next_poi_id: Optional[int] = None,
 ) -> Solution:
     """
     Giải bài toán bằng Phương án 5: Warm-Start Dynamic ALS (mở rộng GPS & Xử lý vỡ kế hoạch).
@@ -447,6 +449,17 @@ def solve(
     deadline = time.perf_counter() + reopt_budget
 
     # 4a. Weather-Triggered Destroy: gỡ bỏ POI Outdoor vi phạm ngưỡng an toàn W < 0.70
+    # Nếu reopt_mode == "keep_next" và có anchor_next_poi_id -> bảo vệ điểm kế tiếp ở vị trí đầu tiên của hậu tố ngày hiện tại
+    keep_anchor_id: Optional[int] = None
+    if reopt_mode == "keep_next":
+        if anchor_next_poi_id is not None and anchor_next_poi_id in suffix_routes[cur_day]:
+            keep_anchor_id = anchor_next_poi_id
+        elif suffix_routes[cur_day]:
+            keep_anchor_id = suffix_routes[cur_day][0]
+        # Đưa keep_anchor_id lên đầu hậu tố ngày hiện tại
+        if keep_anchor_id is not None and suffix_routes[cur_day] and suffix_routes[cur_day][0] != keep_anchor_id:
+            suffix_routes[cur_day] = [keep_anchor_id] + [p for p in suffix_routes[cur_day] if p != keep_anchor_id]
+
     cur_suf = copy.deepcopy(suffix_routes)
     removed_unsafe: List[str] = []
     if min_out_w > 0.0 and before_sol.feasible:
@@ -455,20 +468,26 @@ def solve(
             offset = len(cur_fixed_visits) if k == cur_day else 0
             unsafe_ids = set()
             for v in ds_k.visits[offset:]:
+                if k == cur_day and keep_anchor_id is not None and v.poi_id == keep_anchor_id:
+                    continue
                 if v.environment == "Outdoor" and v.avg_weather < min_out_w:
                     unsafe_ids.add(v.poi_id)
                     removed_unsafe.append(v.poi_name)
             cur_suf[k] = [pid for pid in cur_suf[k] if pid not in unsafe_ids]
 
     # 4b. Drift-Triggered Feasibility Repair: nếu vỡ kế hoạch (lố giờ / đến muộn) làm ngày hiện tại
-    # không còn khả thi, chủ động rút bớt POI vi phạm cửa sổ thời gian (để Repair đẩy sang ngày sau hoặc thay thế)
+    # không còn khả thi, chủ động rút bớt POI vi phạm cửa sổ thời gian (ưu tiên bảo vệ keep_anchor_id nếu còn vào được)
     dropped_drift_ids: List[int] = []
     cur_eval = _eval(cur_suf)
     while not cur_eval.feasible and cur_suf[cur_day]:
-        # Chọn POI mà khi bỏ đi giúp lịch khả thi ngay (ưu tiên giữ POI có P_i^0 cao)
+        # Nếu đang giữ anchor và còn các điểm phía sau -> chỉ xét rút các điểm phía sau trước!
+        droppable_indices = [
+            idx_d for idx_d, pid_d in enumerate(cur_suf[cur_day])
+            if not (keep_anchor_id is not None and pid_d == keep_anchor_id and len(cur_suf[cur_day]) > 1)
+        ]
         best_drop_idx = None
         best_drop_f = -1e18
-        for idx_d, pid_d in enumerate(cur_suf[cur_day]):
+        for idx_d in droppable_indices:
             cand_suf = copy.deepcopy(cur_suf)
             cand_suf[cur_day].pop(idx_d)
             ev_d = _eval(cand_suf)
@@ -479,16 +498,16 @@ def solve(
             dropped_drift_ids.append(cur_suf[cur_day].pop(best_drop_idx))
             cur_eval = _eval(cur_suf)
             break
-        # Nếu bỏ 1 điểm vẫn chưa đủ khả thi -> ưu tiên loại điểm đã quá giờ đóng cửa hoặc hiệu suất thấp nhất
         drop_idx = -1
-        for idx_d, pid_d in enumerate(cur_suf[cur_day]):
+        for idx_d in droppable_indices:
+            pid_d = cur_suf[cur_day][idx_d]
             poi_d = work_instance.poi_map[pid_d]
             if resume_time + poi_d.min_duration > poi_d.close_time + 1e-6:
                 drop_idx = idx_d
                 break
         if drop_idx == -1:
             drop_idx = min(
-                range(len(cur_suf[cur_day])),
+                droppable_indices,
                 key=lambda ix: work_instance.poi_map[cur_suf[cur_day][ix]].base_score,
             )
         dropped_drift_ids.append(cur_suf[cur_day].pop(drop_idx))
@@ -505,6 +524,8 @@ def solve(
                 ds_k = ev_now.days[k]
                 offset = len(cur_fixed_visits) if k == cur_day else 0
                 for idx_suf, pid in enumerate(suf[k]):
+                    if k == cur_day and keep_anchor_id is not None and pid == keep_anchor_id:
+                        continue
                     v_idx = offset + idx_suf
                     if v_idx < len(ds_k.visits):
                         w_val = ds_k.visits[v_idx].avg_weather
@@ -522,6 +543,8 @@ def solve(
                     if k2 == k1:
                         continue
                     for pos2, pid2 in enumerate(suf[k2]):
+                        if k2 == cur_day and keep_anchor_id is not None and pid2 == keep_anchor_id:
+                            continue
                         cand = copy.deepcopy(suf)
                         cand[k1][pos1], cand[k2][pos2] = pid2, pid1
                         ev_c = _eval(cand)
@@ -544,7 +567,8 @@ def solve(
                 for k2 in range(cur_day, num_days):
                     if k2 == k1:
                         continue
-                    for pos2 in range(len(suf[k2]) + 1):
+                    start_pos = 1 if (k2 == cur_day and keep_anchor_id is not None and suf[k2] and suf[k2][0] == keep_anchor_id) else 0
+                    for pos2 in range(start_pos, len(suf[k2]) + 1):
                         cand = copy.deepcopy(suf)
                         moved = cand[k1].pop(pos1)
                         cand[k2].insert(pos2, moved)
@@ -573,7 +597,8 @@ def solve(
             for pid in list(unvis):
                 for k in range(cur_day, num_days):
                     rk = suf[k]
-                    for pos in range(len(rk) + 1):
+                    start_pos = 1 if (k == cur_day and keep_anchor_id is not None and rk and rk[0] == keep_anchor_id) else 0
+                    for pos in range(start_pos, len(rk) + 1):
                         cand_suf = copy.deepcopy(suf)
                         cand_suf[k].insert(pos, pid)
                         ev = _eval(cand_suf)
@@ -601,7 +626,10 @@ def solve(
     for k in range(cur_day, num_days):
         ds_k = cur_eval.days[k]
         offset = len(cur_fixed_visits) if k == cur_day else 0
-        bad_ids = {v.poi_id for v in ds_k.visits[offset:] if v.avg_weather < 0.72}
+        bad_ids = {
+            v.poi_id for v in ds_k.visits[offset:]
+            if v.avg_weather < 0.72 and not (k == cur_day and keep_anchor_id is not None and v.poi_id == keep_anchor_id)
+        }
         if bad_ids:
             dropped_bad = True
             cleaned_suffix[k] = [pid for pid in cleaned_suffix[k] if pid not in bad_ids]
@@ -622,7 +650,10 @@ def solve(
         iters += 1
         cand_suf = copy.deepcopy(best_suf)
 
-        unlocked_list = [(k, pid) for k in range(cur_day, num_days) for pid in cand_suf[k]]
+        unlocked_list = [
+            (k, pid) for k in range(cur_day, num_days) for pid in cand_suf[k]
+            if not (k == cur_day and keep_anchor_id is not None and pid == keep_anchor_id)
+        ]
         if unlocked_list:
             q = min(len(unlocked_list), rng.randint(1, max(1, min(3, len(unlocked_list)))))
             to_drop = {pid for _, pid in rng.sample(unlocked_list, q)}
@@ -664,6 +695,8 @@ def solve(
         if pid in work_instance.poi_map
     ]
     best_sol.drift_report = {
+        "reopt_mode": reopt_mode,
+        "anchored_next_poi": work_instance.poi_map[keep_anchor_id].name if (keep_anchor_id is not None and keep_anchor_id in work_instance.poi_map) else None,
         "drift_type": drift_type,
         "drift_min": drift_min,
         "drift_poi_name": drift_poi_name,
