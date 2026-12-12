@@ -222,7 +222,13 @@ def _eval_with_locked_prefix(
         if total_visit_t > 1e-6
         else 1.0
     )
-    f_score = compute_f_score(instance, z1, z2, z3) if feasible else -1e9
+    cond_pen = (
+        sum((getattr(v, "avg_condition", 1.0) - 1.0) * v.duration for v in all_visits) / total_visit_t
+        if total_visit_t > 1e-6
+        else 0.0
+    )
+    l1, _, _ = instance.config.normalized_lambdas()
+    f_score = (compute_f_score(instance, z1, z2, z3) + 0.05 * l1 * cond_pen) if feasible else -1e9
     return Solution(
         algo_name=algo_name,
         days=days,

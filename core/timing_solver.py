@@ -337,7 +337,16 @@ def solve_day_timing(
                     for idx in range(m)
                 )
                 z3_d = sum(w_list)
-                return compute_f_score(instance, z1_d, 0.0, z3_d)
+                tot_d = sum(durations)
+                cond_pen = (
+                    sum(
+                        (wm.avg_cond(route_ids[idx], day_idx, st_list[idx], durations[idx]) - 1.0) * durations[idx]
+                        for idx in range(m)
+                    )
+                    / max(1.0, tot_d)
+                )
+                l1, _, _ = cfg.normalized_lambdas()
+                return compute_f_score(instance, z1_d, 0.0, z3_d) + 0.05 * l1 * cond_pen
 
             best_f = eval_day_f(starts, waits)
             shift_step = max(15.0, cfg.dt)
@@ -373,6 +382,8 @@ def solve_day_timing(
         else:
             time_leg = float(t_mat[prev_node, pid])
         avg_w = wm.avg_w(pid, day_idx, starts[idx], durations[idx])
+        avg_c = wm.avg_cond(pid, day_idx, starts[idx], durations[idx])
+        cond_lbl = wm.condition_label_at(pid, day_idx, starts[idx] + 0.5 * durations[idx])
         exp_val = wm.experience_value(poi, day_idx, starts[idx], durations[idx])
         visits.append(ScheduledVisit(
             poi_id=pid,
@@ -387,6 +398,8 @@ def solve_day_timing(
             experience=exp_val,
             travel_dist_from_prev=dist_leg,
             travel_time_from_prev=time_leg,
+            avg_condition=avg_c,
+            condition_label=cond_lbl,
         ))
         prev_node = pid
 
@@ -458,7 +471,13 @@ def evaluate_routes(
         else 1.0
     )
 
-    f_score = compute_f_score(instance, z1, z2, z3) if feasible else -1e9
+    cond_pen = (
+        sum((v.avg_condition - 1.0) * v.duration for v in all_visits) / total_visit_t
+        if total_visit_t > 1e-6
+        else 0.0
+    )
+    l1, _, _ = instance.config.normalized_lambdas()
+    f_score = (compute_f_score(instance, z1, z2, z3) + 0.05 * l1 * cond_pen) if feasible else -1e9
     return Solution(
         algo_name=algo_name,
         days=days,

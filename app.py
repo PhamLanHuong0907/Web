@@ -350,6 +350,8 @@ def _build_hourly_slots(
         rain_v = _interp_field(recs_sorted, "rain_mm_h", t_min, 0.0)
         wind_v = _interp_field(recs_sorted, "wind_speed", t_min)
         w_poi = float(wm.point_w(p.id, day_idx, t_min)) if recs_sorted else 1.0
+        c_poi = float(wm.point_cond(p.id, day_idx, t_min)) if recs_sorted else 1.0
+        cond_lbl = wm.condition_label_at(p.id, day_idx, t_min) if recs_sorted else "Trời quang / Nắng đẹp"
         w_main = nearest.weather_main if nearest else "Clear"
         w_desc = (nearest.weather_desc or nearest.weather_main) if nearest else "Ổn định"
         src = nearest.source if nearest else "Simulated"
@@ -370,6 +372,8 @@ def _build_hourly_slots(
             "weather_main": w_main,
             "weather_desc": w_desc,
             "w_val": round(w_poi, 2),
+            "c_val": round(c_poi, 2),
+            "condition_label": cond_lbl,
             "source": src,
             "is_visit_slot": is_active,
         })
@@ -445,6 +449,8 @@ def _build_schedule_weather_forecast(inst: ProblemInstance, sol: Solution) -> Li
                 "depart_str": min_to_hhmm(v.depart_time),
                 "duration_min": round(v.duration, 0),
                 "avg_weather": round(v.avg_weather, 2),
+                "avg_condition": round(getattr(v, "avg_condition", 1.0), 2),
+                "condition_label": getattr(v, "condition_label", "Trời quang / Nắng đẹp"),
                 "visit_temp_c": round(nearest_rec.temp_c, 1) if (nearest_rec and nearest_rec.temp_c is not None) else None,
                 "visit_rain_mm_h": round(nearest_rec.rain_mm_h, 2) if (nearest_rec and nearest_rec.rain_mm_h is not None) else 0.0,
                 "visit_wind_ms": round(nearest_rec.wind_speed, 1) if (nearest_rec and nearest_rec.wind_speed is not None) else None,
@@ -514,6 +520,8 @@ def _serialize_solution(
                 "depart_min": round(v.depart_time, 1),
                 "depart_str": min_to_hhmm(v.depart_time),
                 "avg_weather": round(v.avg_weather, 3),
+                "avg_condition": round(getattr(v, "avg_condition", 1.0), 2),
+                "condition_label": getattr(v, "condition_label", "Trời quang / Nắng đẹp"),
                 "weather_main": near_v.weather_main if near_v else "Clear",
                 "weather_desc": (near_v.weather_desc or near_v.weather_main) if near_v else "",
                 "weather_rain_mm_h": round(near_v.rain_mm_h, 2) if (near_v and near_v.rain_mm_h is not None) else 0.0,

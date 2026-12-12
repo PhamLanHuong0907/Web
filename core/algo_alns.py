@@ -49,7 +49,8 @@ def _destroy_worst_weather_efficiency(
     scored = []
     for k, ds in enumerate(sol.days):
         for v in ds.visits:
-            eff = (v.experience / max(1.0, v.duration)) * (0.4 + 0.6 * v.avg_weather)
+            w_eff = v.avg_weather * (0.7 + 0.3 * getattr(v, "avg_condition", 1.0))
+            eff = (v.experience / max(1.0, v.duration)) * (0.4 + 0.6 * w_eff)
             # Thêm nhiễu nhỏ kiểu Shaw/Ropke để tránh lặp vô hạn
             noise = rng.uniform(0.85, 1.15)
             scored.append((eff * noise, k, v.poi_id))

@@ -573,7 +573,7 @@ function renderSolution(sol) {
               Đến ${v.arrival_str}${v.wait_min > 0 ? ` (chờ ${v.wait_min}p)` : ""} · Tham quan <strong>${v.start_str}–${v.depart_str}</strong> (${v.duration_min}p)
             </div>
             <div class="visit-metrics">
-              <span class="w-chip ${wCls}">${wIcon} W = ${v.avg_weather.toFixed(2)}</span>
+              <span class="w-chip ${wCls}">${wIcon} W = ${v.avg_weather.toFixed(2)}${v.environment !== "Indoor" && v.avg_condition !== undefined ? ` · ${v.condition_label || ""} (C=${Number(v.avg_condition).toFixed(2)})` : ""}</span>
               <span>✨ +${v.experience.toFixed(1)} điểm</span>
               <span>🚗 ${v.travel_dist_km.toFixed(1)} km (${v.travel_time_min.toFixed(0)}p)</span>
             </div>
@@ -703,17 +703,18 @@ function _renderSlotsStrip(slots) {
   return (slots || [])
     .map((sl) => {
       const wv = sl.w_val ?? 1.0;
-      const cls = wv >= 0.8 ? "wf-slot-good" : wv >= 0.55 ? "wf-slot-mid" : "wf-slot-bad";
+      const cv = sl.c_val ?? 1.0;
+      const cls = wv >= 0.8 && cv >= 0.85 ? "wf-slot-good" : wv >= 0.55 && cv >= 0.70 ? "wf-slot-mid" : "wf-slot-bad";
       const activeCls = sl.is_visit_slot ? " wf-slot-active" : "";
       const icon = getWeatherIcon(sl.weather_desc, sl.rain_mm_h, wv, sl.weather_main);
       return `
-        <div class="wf-slot ${cls}${activeCls}" title="${sl.weather_desc || ""}">
+        <div class="wf-slot ${cls}${activeCls}" title="${sl.condition_label || sl.weather_desc || ""}">
           <div class="wf-time">${sl.time_str}${sl.is_visit_slot ? " ★" : ""}</div>
           <div class="wf-icon">${icon}</div>
           <div class="wf-temp">${sl.temp_c !== null ? sl.temp_c + "°C" : "—"}</div>
           <div class="wf-sub">🌧 ${Number(sl.rain_mm_h || 0).toFixed(2)} mm/h</div>
           <div class="wf-sub">💨 ${sl.wind_ms !== null ? sl.wind_ms : "—"} m/s</div>
-          <div class="wf-sub"><strong>W=${wv.toFixed(2)}</strong></div>
+          <div class="wf-sub"><strong>W=${wv.toFixed(2)}</strong>${cv < 1.0 ? ` · C=${cv.toFixed(2)}` : ""}</div>
         </div>
       `;
     })
@@ -754,7 +755,7 @@ function renderScheduleWeather(days) {
           <span class="muted-xs">🕒 ${v.start_str}–${v.depart_str}</span>
         </div>
         <div class="wf-visit-summary">
-          <span class="w-chip ${wCls}">${wIcon} Khi tham quan: W = ${v.avg_weather.toFixed(2)}</span>
+          <span class="w-chip ${wCls}">${wIcon} Khi tham quan: W = ${v.avg_weather.toFixed(2)}${v.environment !== "Indoor" && v.avg_condition !== undefined ? ` · C = ${Number(v.avg_condition).toFixed(2)}` : ""}</span>
           <span>🌡 ${v.visit_temp_c !== null ? v.visit_temp_c + "°C" : "—"}</span>
           <span>🌧 ${Number(v.visit_rain_mm_h || 0).toFixed(2)} mm/h</span>
           <span>💨 ${v.visit_wind_ms !== null ? v.visit_wind_ms + " m/s" : "—"}</span>

@@ -208,10 +208,50 @@ class WeatherModel:
         self.w_grid: Dict[Tuple[int, int], np.ndarray] = {}
         # prefix_grid[(poi_id, day_idx)] -> np.ndarray shape (num_slots + 1,) đơn vị: phút hiệu dụng
         self.prefix_grid: Dict[Tuple[int, int], np.ndarray] = {}
+        # cond_grid / cond_prefix_grid: hệ số dạng thời tiết C_{i,t} ∈ [0, 1] (phân biệt nắng đẹp vs u ám vs mưa nhẹ cho Outdoor)
+        self.cond_grid: Dict[Tuple[int, int], np.ndarray] = {}
+        self.cond_prefix_grid: Dict[Tuple[int, int], np.ndarray] = {}
         # quality_flags[(poi_id, day_idx)] -> str ("FULL" | "PARTIAL" | "UNAVAILABLE")
         self.quality_flags: Dict[Tuple[int, int], str] = {}
 
         self._build_grids()
+
+    @staticmethod
+    def classify_condition(rec: WeatherRecord) -> Tuple[str, float]:
+        """
+        Phân loại dạng thời tiết (condition_label, alpha_cond ∈ [0.60, 1.00]) để cân nhắc ưu tiên
+        cho điểm Outdoor (VD: Trời quang 1.00 > Mây u ám 0.90 > Mưa nhẹ/phùn 0.78 > Mưa rào 0.70 > Dông 0.60).
+        """
+        if not rec.record_available:
+            return "Không rõ", 1.0
+        txt = f"{rec.weather_desc or ''} {rec.weather_main or ''}".lower()
+        rain = float(rec.rain_mm_h or 0.0)
+        if "thunder" in txt or "dông" in txt or "bão" in txt or "storm" in txt or rain >= 10.0:
+            return "Mưa dông / Bão", 0.60
+        if rain >= 0.5 or "heavy rain" in txt or "mưa to" in txt or "mưa lớn" in txt or "mưa vừa" in txt or "mưa rào" in txt:
+            return "Mưa vừa / Mưa rào", 0.70
+        if rain > 0.0 or "rain" in txt or "drizzle" in txt or "mưa" in txt or "phùn" in txt:
+            return "Mưa nhẹ / Mưa phùn", 0.78
+        if "fog" in txt or "mist" in txt or "haze" in txt or "sương" in txt:
+            return "Sương mù", 0.85
+        if "u ám" in txt or "mây đen" in txt or "overcast" in txt or "nhiều mây" in txt or "broken clouds" in txt:
+            return "Mây u ám / Nhiều mây", 0.90
+        if "cloud" in txt or "mây" in txt:
+            return "Ít mây / Mây rải rác", 0.96
+        return "Trời quang / Nắng đẹp", 1.00
+
+    def compute_condition_factor(self, poi: POI, rec: WeatherRecord) -> Tuple[float, str]:
+        """
+        Tính hệ số dạng thời tiết C_{i,t} = 1 - rho_i * (1 - alpha_cond) lưu song song với W_{i,t}.
+        - Indoor (rho_i = 0): C_{i,t} = 1.00
+        - Mixed (rho_i = 0.5): giảm một nửa mức ảnh hưởng
+        - Outdoor (rho_i = 1.0): phản ánh đầy đủ hạn chế trải nghiệm khi u ám / mưa nhẹ / sắp mưa.
+        """
+        label, alpha = self.classify_condition(rec)
+        rho_i = poi.rho(self.config.rho_mix)
+        if rho_i == 0.0:
+            return 1.0, label
+        return clip01(1.0 - rho_i * (1.0 - alpha)), label
 
     @staticmethod
     def compute_penalties(rec: WeatherRecord) -> Dict[str, Optional[float]]:
@@ -289,31 +329,40 @@ class WeatherModel:
             for day_idx in range(num_days):
                 recs = self.records_by_poi_day.get((poi_id, day_idx), [])
                 w_arr = np.ones(self.num_slots, dtype=np.float64)
+                c_arr = np.ones(self.num_slots, dtype=np.float64)
                 flag = "UNAVAILABLE" if not recs else "FULL"
 
                 if recs:
                     recs_sorted = sorted(recs, key=lambda r: r.timestamp_min)
                     ts = np.array([r.timestamp_min for r in recs_sorted], dtype=np.float64)
                     ws = []
+                    cs = []
                     for r in recs_sorted:
                         w_val, r_flag = self.compute_suitability(poi, r)
+                        c_val, _ = self.compute_condition_factor(poi, r)
                         ws.append(w_val)
+                        cs.append(c_val)
                         if r_flag == "UNAVAILABLE":
                             flag = "UNAVAILABLE"
                         elif r_flag == "PARTIAL" and flag == "FULL":
                             flag = "PARTIAL"
                     ws_arr = np.array(ws, dtype=np.float64)
+                    cs_arr = np.array(cs, dtype=np.float64)
 
                     # Nội suy tuyến tính cho tâm mỗi ô thời gian dt
                     centers = (np.arange(self.num_slots) + 0.5) * self.dt
-                    w_arr = np.interp(centers, ts, ws_arr)
-                    w_arr = np.clip(w_arr, 0.0, 1.0)
+                    w_arr = np.clip(np.interp(centers, ts, ws_arr), 0.0, 1.0)
+                    c_arr = np.clip(np.interp(centers, ts, cs_arr), 0.0, 1.0)
 
                 prefix = np.zeros(self.num_slots + 1, dtype=np.float64)
                 prefix[1:] = np.cumsum(w_arr) * self.dt
+                c_prefix = np.zeros(self.num_slots + 1, dtype=np.float64)
+                c_prefix[1:] = np.cumsum(c_arr) * self.dt
 
                 self.w_grid[(poi_id, day_idx)] = w_arr
                 self.prefix_grid[(poi_id, day_idx)] = prefix
+                self.cond_grid[(poi_id, day_idx)] = c_arr
+                self.cond_prefix_grid[(poi_id, day_idx)] = c_prefix
                 self.quality_flags[(poi_id, day_idx)] = flag
 
     def integral_w(self, poi_id: int, day_idx: int, t_start: float, duration: float) -> float:
@@ -351,6 +400,41 @@ class WeatherModel:
             return 1.0
         idx = min(self.num_slots - 1, max(0, int(t // self.dt)))
         return float(w_arr[idx])
+
+    def point_cond(self, poi_id: int, day_idx: int, t: float) -> float:
+        """Hệ số dạng thời tiết C_{i,t} tại thời điểm t."""
+        c_arr = self.cond_grid.get((poi_id, day_idx))
+        if c_arr is None:
+            return 1.0
+        idx = min(self.num_slots - 1, max(0, int(t // self.dt)))
+        return float(c_arr[idx])
+
+    def avg_cond(self, poi_id: int, day_idx: int, t_start: float, duration: float) -> float:
+        """Hệ số dạng thời tiết trung bình \bar{C}_{ik} trong khoảng [t_start, t_start + duration]."""
+        if duration <= 1e-9 or poi_id == 0:
+            return self.point_cond(poi_id, day_idx, t_start)
+        prefix = self.cond_prefix_grid.get((poi_id, day_idx))
+        c_arr = self.cond_grid.get((poi_id, day_idx))
+        if prefix is None or c_arr is None:
+            return 1.0
+
+        def eval_p(t: float) -> float:
+            tc = min(self.horizon_min, max(0.0, t))
+            idx = int(tc // self.dt)
+            if idx >= self.num_slots:
+                return float(prefix[self.num_slots])
+            return float(prefix[idx] + (tc - idx * self.dt) * c_arr[idx])
+
+        return clip01(max(0.0, eval_p(t_start + duration) - eval_p(t_start)) / duration)
+
+    def condition_label_at(self, poi_id: int, day_idx: int, t: float) -> str:
+        """Trả về nhãn dạng thời tiết gần thời điểm t nhất."""
+        recs = self.records_by_poi_day.get((poi_id, day_idx), [])
+        if not recs:
+            return "Trời quang / Nắng đẹp"
+        nearest = min(recs, key=lambda r: abs(r.timestamp_min - t))
+        label, _ = self.classify_condition(nearest)
+        return label
 
     def experience_value(self, poi: POI, day_idx: int, t_start: float, duration: float) -> float:
         """Giá trị trải nghiệm tích lũy V_{ik} theo (30)/(33)."""
@@ -425,10 +509,12 @@ class ScheduledVisit:
     start_time: float         # t_ik (phút)
     duration: float           # d_ik (phút)
     depart_time: float        # r_ik = t_ik + d_ik (phút)
-    avg_weather: float        # \bar{W}_{ik}
+    avg_weather: float        # \bar{W}_{ik} (theo công thức gốc)
     experience: float         # V_ik
     travel_dist_from_prev: float   # km
     travel_time_from_prev: float   # phút
+    avg_condition: float = 1.0     # \bar{C}_{ik} (hệ số dạng thời tiết: nắng đẹp vs u ám vs mưa nhẹ)
+    condition_label: str = "Trời quang / Nắng đẹp"
 
 
 @dataclass
