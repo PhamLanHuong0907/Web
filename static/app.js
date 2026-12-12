@@ -25,6 +25,10 @@ const state = {
   hasCenteredOnGps: false,
   mapPickTarget: null, // null | "gps" | "start_depot" | "end_depot"
   autoSyncTimer: null,
+  // Visit lifecycle & Schedule Drift tracking
+  visitedPoiIds: new Set(),
+  visitingPoiId: null,
+  skippedPoiIds: new Set(),
   // Leaflet layers
   map: null,
   routeLayer: null,
@@ -428,11 +432,25 @@ function renderSolution(sol) {
   const banner = $("diff-banner");
   if (sol.diff_info) {
     const d = sol.diff_info;
-    const remTxt = d.removed_pois.length ? `Gỡ (tránh thời tiết xấu): <b>${d.removed_pois.join(", ")}</b>` : "Không gỡ điểm nào";
+    const dr = d.drift_report || {};
+    let driftLine = "";
+    if (dr.drift_type === "overstay") {
+      driftLine = `⚠️ <strong>Xử lý chơi lố giờ (+${dr.drift_min}p tại ${dr.drift_poi_name || "POI"})</strong> · Tiếp nối từ ${dr.resume_time_str}`;
+    } else if (dr.drift_type === "late_arrival") {
+      driftLine = `⚠️ <strong>Xử lý đến muộn (+${dr.drift_min}p tới ${dr.drift_poi_name || "POI"})</strong> · Định tuyến lại từ ${dr.resume_from_gps ? "vị trí GPS hiện tại" : "điểm trước"} lúc ${dr.resume_time_str}`;
+    } else if (dr.drift_type === "early_finish") {
+      driftLine = `✨ <strong>Hoàn thành sớm (-${dr.drift_min}p tại ${dr.drift_poi_name || "POI"})</strong> · Đã tận dụng quỹ thời gian dư từ ${dr.resume_time_str}`;
+    }
+    const reschedTxt =
+      dr.rescheduled_to_next_days && dr.rescheduled_to_next_days.length
+        ? ` · Đẩy sang ngày sau: <b>${dr.rescheduled_to_next_days.join(", ")}</b>`
+        : "";
+    const remTxt = d.removed_pois.length ? `Gỡ: <b>${d.removed_pois.join(", ")}</b>` : "Không gỡ điểm nào";
     const addTxt = d.added_pois.length ? `Thay thế/Thêm mới: <b>${d.added_pois.join(", ")}</b>` : "";
     banner.innerHTML = `
       <div>
         <strong>⚡ Đã tái tối ưu động (PA5):</strong> ${d.event_summary} · Khóa cứng <strong>${d.locked_count}</strong> điểm đã đi.
+        ${driftLine ? "<br/>" + driftLine + reschedTxt : ""}
         <br/>${remTxt}${addTxt ? " · " + addTxt : ""}
       </div>
       <div>
@@ -506,15 +524,43 @@ function renderSolution(sol) {
           state.gpsLat !== null ? `${state.gpsLat},${state.gpsLon}` : `${sol.depot.lat},${sol.depot.lon}`;
         const gNavUrl = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(navOrigin)}&destination=${v.lat},${v.lon}&travelmode=driving`;
 
+        const isCompleted = state.visitedPoiIds.has(v.poi_id) || v.status === "completed";
+        const isVisiting = !isCompleted && (state.visitingPoiId === v.poi_id || v.status === "visiting");
+        const effNow = getEffectiveNow();
+        const isToday = effNow.dayIdx === day.day_idx;
+        let driftChip = "";
+        let isDriftWarn = false;
+        if (isToday && isVisiting && effNow.timeMin > v.depart_min + 2) {
+          const overM = Math.round(effNow.timeMin - v.depart_min);
+          driftChip = `<span class="status-chip status-drift">⚠️ Lố giờ rời +${overM}p</span>`;
+          isDriftWarn = true;
+        } else if (isToday && !isCompleted && !isVisiting && effNow.timeMin >= v.start_min + 2) {
+          const lateM = Math.round(effNow.timeMin - v.start_min);
+          driftChip = `<span class="status-chip status-drift">⚠️ Chưa đến (+${lateM}p)</span>`;
+          isDriftWarn = true;
+        }
+
+        const statusChip = isCompleted
+          ? '<span class="status-chip status-completed">✅ Đã hoàn thành</span>'
+          : isVisiting
+          ? '<span class="status-chip status-visiting">📍 Đang tham quan</span>'
+          : v.locked
+          ? '<span class="lock-chip">🔒 Đã khóa</span>'
+          : "";
+
         const card = document.createElement("div");
-        card.className = "visit-card" + (v.locked ? " locked" : "");
+        card.className =
+          "visit-card" +
+          (isCompleted ? " completed" : isVisiting ? " visiting" : v.locked ? " locked" : "") +
+          (isDriftWarn ? " drift-warn" : "");
         card.innerHTML = `
-          <div class="visit-num" style="background:${color};">${idx + 1}</div>
+          <div class="visit-num" style="background:${isCompleted ? "#16a34a" : isVisiting ? "#2563eb" : color};">${isCompleted ? "✓" : idx + 1}</div>
           <div class="visit-info">
             <div class="visit-title">
               <span>${v.poi_name}</span>
               <span class="badge badge-${v.environment}">${v.environment}</span>
-              ${v.locked ? '<span class="lock-chip">🔒 Đã khóa</span>' : ""}
+              ${statusChip}
+              ${driftChip}
             </div>
             <div class="visit-time">
               Đến ${v.arrival_str}${v.wait_min > 0 ? ` (chờ ${v.wait_min}p)` : ""} · Tham quan <strong>${v.start_str}–${v.depart_str}</strong> (${v.duration_min}p)
@@ -525,6 +571,13 @@ function renderSolution(sol) {
               <span>🚗 ${v.travel_dist_km.toFixed(1)} km (${v.travel_time_min.toFixed(0)}p)</span>
             </div>
             <div class="visit-actions">
+              ${
+                !isCompleted
+                  ? `${!isVisiting ? `<button class="btn-mini btn-mini-checkin" data-checkin="${v.poi_id}">📍 Đã đến</button>` : ""}
+                     <button class="btn-mini btn-mini-done" data-done="${v.poi_id}">✅ Đã xong</button>
+                     <button class="btn-mini btn-mini-skip" data-skip="${v.poi_id}">⏭ Bỏ qua</button>`
+                  : ""
+              }
               <button class="btn-mini btn-mini-nav" data-nav-lat="${v.lat}" data-nav-lon="${v.lon}" data-nav-name="${v.poi_name}">🧭 Dẫn đường</button>
               <a class="btn-mini" href="${gNavUrl}" target="_blank" rel="noopener">🗺 Google Maps</a>
             </div>
@@ -533,6 +586,18 @@ function renderSolution(sol) {
         card.querySelector("[data-nav-lat]").addEventListener("click", () => {
           navigateToTarget(v.lat, v.lon, v.poi_name);
         });
+        const btnIn = card.querySelector("[data-checkin]");
+        if (btnIn) {
+          btnIn.addEventListener("click", () => markPoiVisiting(v.poi_id, v.poi_name));
+        }
+        const btnDone = card.querySelector("[data-done]");
+        if (btnDone) {
+          btnDone.addEventListener("click", () => markPoiCompleted(v.poi_id, v.poi_name));
+        }
+        const btnSkip = card.querySelector("[data-skip]");
+        if (btnSkip) {
+          btnSkip.addEventListener("click", () => markPoiSkipped(v.poi_id, v.poi_name));
+        }
         sec.appendChild(card);
       });
       const retCard = document.createElement("div");
@@ -553,6 +618,7 @@ function renderSolution(sol) {
   }
   renderSolutionOnMap(sol);
   updateGpsNearestDisplay();
+  checkScheduleDrift();
 }
 
 function renderDayPillsFromDays(days) {
@@ -758,6 +824,169 @@ function setGpsPosition(lat, lon, sourceLabel = "GPS") {
     state.gpsMarker.setLatLng([lat, lon]);
   }
   updateGpsNearestDisplay();
+  handleGpsGeofence(lat, lon);
+  checkScheduleDrift();
+}
+
+function getEffectiveNow() {
+  const useSim = $("chk-sim-time") && $("chk-sim-time").checked;
+  if (useSim) {
+    const dVal = Math.max(1, parseInt($("inp-sim-day").value, 10) || 1);
+    const tStr = ($("inp-sim-time").value || "11:00").trim();
+    const [hh, mm] = tStr.split(":").map((x) => parseInt(x, 10) || 0);
+    return { dayIdx: dVal - 1, timeMin: hh * 60 + mm, timeStr: tStr, isSim: true };
+  }
+  const now = new Date();
+  let dayIdx = 0;
+  if ($("inp-start-date") && $("inp-start-date").value) {
+    const startD = new Date($("inp-start-date").value + "T00:00:00");
+    const todayD = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const diff = Math.round((todayD - startD) / 86400000);
+    const maxD = state.solution ? state.solution.days.length - 1 : 0;
+    dayIdx = Math.max(0, Math.min(maxD, diff));
+  }
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  return { dayIdx, timeMin: now.getHours() * 60 + now.getMinutes(), timeStr: `${hh}:${mm}`, isSim: false };
+}
+
+function handleGpsGeofence(lat, lon) {
+  if (!state.solution) return;
+  const eff = getEffectiveNow();
+  const day = state.solution.days[eff.dayIdx];
+  if (!day) return;
+
+  if (state.visitingPoiId !== null) {
+    const curV = day.visits.find((v) => v.poi_id === state.visitingPoiId);
+    if (curV && haversineMeters(lat, lon, curV.lat, curV.lon) > 350) {
+      state.visitedPoiIds.add(curV.poi_id);
+      state.visitingPoiId = null;
+      showToast(`✅ GPS phát hiện bạn đã rời "${curV.poi_name}" — tự động đánh dấu Đã hoàn thành!`, 3500);
+      renderSolution(state.solution);
+    }
+  }
+
+  for (const v of day.visits) {
+    if (state.visitedPoiIds.has(v.poi_id) || state.visitingPoiId === v.poi_id) continue;
+    if (haversineMeters(lat, lon, v.lat, v.lon) <= 250) {
+      state.visitingPoiId = v.poi_id;
+      showToast(`📍 GPS phát hiện bạn đã tới "${v.poi_name}" — đánh dấu Đang tham quan!`, 3500);
+      renderSolution(state.solution);
+      break;
+    }
+  }
+}
+
+function markPoiVisiting(poiId, poiName) {
+  state.visitedPoiIds.delete(poiId);
+  state.skippedPoiIds.delete(poiId);
+  state.visitingPoiId = poiId;
+  showToast(`📍 Đã đánh dấu Đang tham quan "${poiName}"!`);
+  if (state.solution) renderSolution(state.solution);
+}
+
+function markPoiCompleted(poiId, poiName) {
+  state.visitedPoiIds.add(poiId);
+  if (state.visitingPoiId === poiId) state.visitingPoiId = null;
+  showToast(`✅ Đã hoàn thành "${poiName}" — đang cập nhật phần lịch trình còn lại bằng PA5...`);
+  if (state.solution) {
+    renderSolution(state.solution);
+    runDynamicPA5(false);
+  }
+}
+
+function markPoiSkipped(poiId, poiName) {
+  state.skippedPoiIds.add(poiId);
+  state.visitedPoiIds.delete(poiId);
+  if (state.visitingPoiId === poiId) state.visitingPoiId = null;
+  showToast(`⏭ Đã bỏ qua "${poiName}" — PA5 đang tối ưu bù lịch trình...`);
+  if (state.solution) runDynamicPA5(false);
+}
+
+function checkScheduleDrift() {
+  const banner = $("drift-banner");
+  const elDone = $("trip-completed-count");
+  const elVis = $("trip-visiting-name");
+  const elStat = $("trip-drift-status");
+
+  if (!state.solution) {
+    if (banner) banner.classList.add("hidden");
+    return;
+  }
+
+  const eff = getEffectiveNow();
+  const day = state.solution.days[eff.dayIdx];
+  const visitingObj =
+    state.visitingPoiId !== null
+      ? state.solution.days.flatMap((d) => d.visits).find((v) => v.poi_id === state.visitingPoiId)
+      : null;
+
+  if (elDone) elDone.textContent = `${state.visitedPoiIds.size} điểm`;
+  if (elVis) elVis.textContent = visitingObj ? visitingObj.poi_name : "Chưa check-in";
+
+  if (!day || !day.visits.length) {
+    if (elStat) elStat.textContent = "🟢 Đúng tiến độ";
+    if (banner) banner.classList.add("hidden");
+    return;
+  }
+
+  let alertHtml = "";
+  let severe = false;
+
+  if (visitingObj && eff.timeMin > visitingObj.depart_min + 2) {
+    const overM = Math.round(eff.timeMin - visitingObj.depart_min);
+    severe = overM >= 15;
+    if (elStat) elStat.textContent = `🟠 Lố giờ rời +${overM}p tại ${visitingObj.poi_name}`;
+    alertHtml = `
+      <div>
+        <strong>⚠️ Vỡ kế hoạch (Chơi lố giờ +${overM} phút):</strong>
+        Bạn vẫn đang ở <b>${visitingObj.poi_name}</b> (lịch rời ${visitingObj.depart_str}, hiện tại ${eff.timeStr}).
+        Bấm cập nhật để PA5 tự co thời lượng hoặc dời điểm sau sang ngày kế tiếp!
+      </div>
+      <button class="btn btn-sm btn-accent" id="btn-drift-reopt">⚡ Tái tối ưu PA5 ngay</button>
+    `;
+  } else {
+    const nextPending = day.visits.find(
+      (v) => !state.visitedPoiIds.has(v.poi_id) && v.poi_id !== state.visitingPoiId
+    );
+    if (nextPending) {
+      let etaMin = eff.timeMin;
+      let distNote = "";
+      if (state.gpsLat !== null && state.gpsLon !== null) {
+        const dM = haversineMeters(state.gpsLat, state.gpsLon, nextPending.lat, nextPending.lon);
+        const travelMin = Math.round(((dM / 1000.0) * 1.28 / 28.0) * 60.0);
+        etaMin = eff.timeMin + travelMin;
+        distNote = ` (cách ${dM < 1000 ? Math.round(dM) + "m" : (dM / 1000).toFixed(1) + "km"}, đi ~${travelMin}p)`;
+      }
+      if (etaMin > nextPending.start_min + 5 || eff.timeMin >= nextPending.start_min + 2) {
+        const lateM = Math.round(Math.max(etaMin - nextPending.start_min, eff.timeMin - nextPending.start_min));
+        severe = lateM >= 15;
+        if (elStat) elStat.textContent = `🔴 Trễ giờ đến +${lateM}p tới ${nextPending.poi_name}`;
+        alertHtml = `
+          <div>
+            <strong>⚠️ Vỡ kế hoạch (Đến muộn ~${lateM} phút):</strong>
+            Lịch đến <b>${nextPending.poi_name}</b> lúc ${nextPending.start_str}, hiện tại ${eff.timeStr} bạn vẫn chưa tới${distNote}.
+            PA5 có thể định tuyến lại trực tiếp từ vị trí GPS hiện tại!
+          </div>
+          <button class="btn btn-sm btn-accent" id="btn-drift-reopt">⚡ Cập nhật từ GPS (PA5)</button>
+        `;
+      } else {
+        if (elStat) elStat.textContent = `🟢 Đúng tiến độ (tiếp theo: ${nextPending.poi_name} lúc ${nextPending.start_str})`;
+      }
+    } else {
+      if (elStat) elStat.textContent = "🟢 Đã hoàn thành toàn bộ điểm trong ngày!";
+    }
+  }
+
+  if (alertHtml && banner) {
+    banner.innerHTML = alertHtml;
+    banner.classList.toggle("drift-severe", severe);
+    banner.classList.remove("hidden");
+    const btn = $("btn-drift-reopt");
+    if (btn) btn.onclick = () => runDynamicPA5(false);
+  } else if (banner) {
+    banner.classList.add("hidden");
+  }
 }
 
 function updateGpsNearestDisplay() {
@@ -1141,6 +1370,9 @@ async function runPlanPA3() {
     if (!resp.ok) throw new Error(data.detail || "Lỗi máy chủ");
 
     state.selectedDayFilter = "ALL";
+    state.visitedPoiIds = new Set();
+    state.visitingPoiId = null;
+    state.skippedPoiIds = new Set();
     renderSolution(data);
     showToast(`Hoàn tất lập lịch PA3: ${data.summary.visited_count} điểm, Z₁ = ${data.summary.z1.toFixed(1)}!`);
   } catch (err) {
@@ -1160,11 +1392,17 @@ async function runDynamicPA5(isAuto = false) {
     setLoading(true, "Đang tải thời tiết trực tuyến (OpenWeatherMap) & tái tối ưu hành trình bằng PA5...");
   }
   try {
+    const useSim = $("chk-sim-time") && $("chk-sim-time").checked;
     const payload = {
       gps_lat: state.gpsLat,
       gps_lon: state.gpsLon,
       auto_trigger: Boolean(isAuto),
       time_limit_sec: 2.0,
+      visited_poi_ids: Array.from(state.visitedPoiIds),
+      visiting_poi_id: state.visitingPoiId,
+      skipped_poi_ids: Array.from(state.skippedPoiIds),
+      sim_time_str: useSim ? ($("inp-sim-time").value || null) : null,
+      sim_day_idx: useSim ? Math.max(0, (parseInt($("inp-sim-day").value, 10) || 1) - 1) : null,
     };
 
     const resp = await fetch("/api/dynamic-update", {
@@ -1216,6 +1454,21 @@ function bindEvents() {
   $("sel-auto-interval").addEventListener("change", () => {
     if ($("chk-auto-sync").checked) setupAutoSyncTimer();
   });
+  if ($("chk-sim-time")) {
+    $("chk-sim-time").addEventListener("change", () => {
+      $("sim-time-box").classList.toggle("hidden", !$("chk-sim-time").checked);
+      if (state.solution) renderSolution(state.solution);
+    });
+    $("inp-sim-day").addEventListener("change", () => {
+      if (state.solution) renderSolution(state.solution);
+    });
+    $("inp-sim-time").addEventListener("change", () => {
+      if (state.solution) renderSolution(state.solution);
+    });
+  }
+  setInterval(() => {
+    if (state.solution) checkScheduleDrift();
+  }, 15000);
   $("btn-search").addEventListener("click", runSearchPoi);
   $("inp-search").addEventListener("keydown", (e) => {
     if (e.key === "Enter") runSearchPoi();

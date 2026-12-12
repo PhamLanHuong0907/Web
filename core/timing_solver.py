@@ -7,7 +7,7 @@ triệt tiêu thời gian chờ (l_ik) và căn chỉnh khung giờ thời tiế
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from models import (
@@ -76,9 +76,11 @@ def _forward_simulate(
     durations: List[float],
     depart_time: float,
     start_node: int = 0,
+    first_leg_time: Optional[Dict[int, float]] = None,
 ) -> Optional[Tuple[List[float], List[float], List[float], float]]:
     """
     Mô phỏng tiến theo thứ tự route_ids với thời lượng durations và giờ xuất phát depart_time.
+    Hỗ trợ first_leg_time (thời gian di chuyển từ vị trí GPS thực tế tới POI đầu tiên của hậu tố).
     Trả về (arrivals, waits, starts, return_depot_time) nếu khả thi, ngược lại trả về None.
     """
     m = len(route_ids)
@@ -96,7 +98,10 @@ def _forward_simulate(
 
     for idx, pid in enumerate(route_ids):
         poi = instance.poi_map[pid]
-        travel_t = float(t_mat[cur_node, pid])
+        if idx == 0 and first_leg_time is not None and pid in first_leg_time:
+            travel_t = float(first_leg_time[pid])
+        else:
+            travel_t = float(t_mat[cur_node, pid])
         arr = cur_time + travel_t
         start = max(arr, poi.open_time)
         wait = start - arr
@@ -131,6 +136,8 @@ def solve_day_timing(
     resume_node: int = 0,
     resume_time: Optional[float] = None,
     weather_align: bool = True,
+    first_leg_time: Optional[Dict[int, float]] = None,
+    first_leg_dist: Optional[Dict[int, float]] = None,
 ) -> DaySchedule:
     """
     Giải bài toán con tối ưu thời điểm tham quan (t_ik), thời lượng (d_ik) và thời gian chờ (l_ik)
@@ -185,7 +192,10 @@ def solve_day_timing(
 
     # Bước 1: Kiểm tra khả thi với thời lượng tối thiểu D_i^min
     depart_time = t_start
-    sim = _forward_simulate(instance, day_idx, route_ids, durations, depart_time, start_node=resume_node)
+    sim = _forward_simulate(
+        instance, day_idx, route_ids, durations, depart_time,
+        start_node=resume_node, first_leg_time=first_leg_time,
+    )
     if sim is None:
         return DaySchedule(
             day_idx=day_idx,
@@ -200,11 +210,14 @@ def solve_day_timing(
 
     # Bước 2: Lùi giờ xuất phát khỏi depot (nếu cho phép và không đang khóa tiền tố)
     # Giúp xóa thời gian chờ ở POI đầu tiên (waits[0]) và đón khung giờ thời tiết tốt hơn
-    if cfg.allow_delayed_start and not fixed_visits:
+    if cfg.allow_delayed_start and not fixed_visits and first_leg_time is None:
         if waits[0] > 1e-6:
             # Lùi depart_time đúng bằng waits[0] -> không ảnh hưởng lịch các POI sau mà giảm thẳng Z3!
             cand_dep = depart_time + waits[0]
-            sim2 = _forward_simulate(instance, day_idx, route_ids, durations, cand_dep, start_node=resume_node)
+            sim2 = _forward_simulate(
+                instance, day_idx, route_ids, durations, cand_dep,
+                start_node=resume_node, first_leg_time=first_leg_time,
+            )
             if sim2 is not None:
                 depart_time = cand_dep
                 arrivals, waits, starts, ret_time = sim2
@@ -247,7 +260,10 @@ def solve_day_timing(
             add_d = min(rem_wait, max_add_dur, max_shift_mid)
             if add_d > 1e-6:
                 durations[p] += add_d
-                sim_new = _forward_simulate(instance, day_idx, route_ids, durations, depart_time, start_node=resume_node)
+                sim_new = _forward_simulate(
+                    instance, day_idx, route_ids, durations, depart_time,
+                    start_node=resume_node, first_leg_time=first_leg_time,
+                )
                 if sim_new is not None:
                     arrivals, waits, starts, ret_time = sim_new
                     rem_wait = waits[j]
@@ -287,7 +303,10 @@ def solve_day_timing(
             break
 
         durations[best_p] += best_add
-        sim_new = _forward_simulate(instance, day_idx, route_ids, durations, depart_time, start_node=resume_node)
+        sim_new = _forward_simulate(
+            instance, day_idx, route_ids, durations, depart_time,
+            start_node=resume_node, first_leg_time=first_leg_time,
+        )
         if sim_new is None:
             durations[best_p] -= best_add
             break
@@ -296,7 +315,7 @@ def solve_day_timing(
     # Bước 5: Weather-Optimal Shift Alignment (Cơ chế chọn lọc dịch chuyển toàn tuyến đón thời tiết tốt nhất)
     # Nếu cho phép lùi giờ xuất phát (chưa khóa tiền tố) và còn slack ở cuối ngày,
     # thử dịch depart_time theo lưới để tối đa hóa tổng F (đặc biệt giúp POI Outdoor né khung mưa!)
-    if weather_align and cfg.allow_delayed_start and not fixed_visits:
+    if weather_align and cfg.allow_delayed_start and not fixed_visits and first_leg_time is None:
         max_shifts = _compute_max_shift(instance, route_ids, starts, durations, waits, t_end)
         # Giới hạn dịch toàn tuyến sao cho mọi POI vẫn trong cửa sổ thời gian
         route_shift_cap = max_shifts[0]
@@ -345,8 +364,14 @@ def solve_day_timing(
     prev_node = resume_node
     for idx, pid in enumerate(route_ids):
         poi = instance.poi_map[pid]
-        dist_leg = float(d_mat[prev_node, pid])
-        time_leg = float(t_mat[prev_node, pid])
+        if idx == 0 and first_leg_dist is not None and pid in first_leg_dist:
+            dist_leg = float(first_leg_dist[pid])
+        else:
+            dist_leg = float(d_mat[prev_node, pid])
+        if idx == 0 and first_leg_time is not None and pid in first_leg_time:
+            time_leg = float(first_leg_time[pid])
+        else:
+            time_leg = float(t_mat[prev_node, pid])
         avg_w = wm.avg_w(pid, day_idx, starts[idx], durations[idx])
         exp_val = wm.experience_value(poi, day_idx, starts[idx], durations[idx])
         visits.append(ScheduledVisit(

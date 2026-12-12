@@ -179,14 +179,30 @@
         </div>
 
         <div class="card">
-          <div class="card-title">🕒 Trạng thái thời gian thực (Tự động)</div>
+          <div class="card-title">🕒 Trạng thái tiến độ &amp; Vỡ kế hoạch</div>
           <div class="gps-readout">
             <div><strong>Đồng hồ hệ thống:</strong> <span id="live-clock">—</span></div>
-            <div><strong>Khóa tiền tố:</strong> Tự động khóa các điểm trước giờ thực tế hiện tại 🔒</div>
+            <div><strong>Đã hoàn thành:</strong> <span id="trip-completed-count">0 điểm</span></div>
+            <div><strong>Đang tham quan:</strong> <span id="trip-visiting-name">Chưa check-in</span></div>
+            <div><strong>Tiến độ lịch trình:</strong> <span id="trip-drift-status">🟢 Chưa bắt đầu</span></div>
+          </div>
+          <label class="checkbox-row" style="margin-top:10px;">
+            <input id="chk-sim-time" type="checkbox" />
+            <span>🧪 Mô phỏng giờ thực tế (test vỡ kế hoạch)</span>
+          </label>
+          <div id="sim-time-box" class="grid-2 hidden" style="margin-top:6px;">
+            <div class="field">
+              <label>Ngày kiểm tra</label>
+              <input id="inp-sim-day" type="number" min="1" max="14" value="1" />
+            </div>
+            <div class="field">
+              <label>Giờ hiện tại</label>
+              <input id="inp-sim-time" type="time" value="11:00" />
+            </div>
           </div>
           <label class="checkbox-row" style="margin-top:10px;">
             <input id="chk-auto-sync" type="checkbox" />
-            <span>Tự động làm mới thời tiết &amp; cập nhật PA5</span>
+            <span>Tự động đồng bộ GPS, thời tiết &amp; cập nhật PA5</span>
           </label>
           <div class="field" style="margin-top:6px;">
             <label>Chu kỳ tự động kiểm tra</label>
@@ -241,6 +257,9 @@
           <div id="kpi-algo" class="kpi-value-sm">Chưa chạy</div>
         </div>
       </div>
+
+      <!-- SCHEDULE DRIFT ALERT BANNER -->
+      <div id="drift-banner" class="drift-banner hidden"></div>
 
       <!-- DYNAMIC DIFF BANNER (SHOWN AFTER PA5) -->
       <div id="diff-banner" class="diff-banner hidden"></div>

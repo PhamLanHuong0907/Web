@@ -123,8 +123,13 @@ class PoiWeatherRequest(BaseModel):
 class DynamicUpdateRequest(BaseModel):
     gps_lat: Optional[float] = None
     gps_lon: Optional[float] = None
-    auto_trigger: bool = False  # True nếu gọi từ bộ hẹn giờ tự động (chỉ tái tối ưu khi thời tiết/vị trí đổi)
+    auto_trigger: bool = False  # True nếu gọi từ bộ hẹn giờ tự động
     time_limit_sec: float = 2.0
+    visited_poi_ids: Optional[List[int]] = None   # Các POI đã hoàn thành (completed)
+    visiting_poi_id: Optional[int] = None         # POI đang tham quan (visiting)
+    skipped_poi_ids: Optional[List[int]] = None   # Các POI bỏ qua (skipped)
+    sim_time_str: Optional[str] = None            # Tùy chọn giờ mô phỏng "HH:MM" (mặc định None = đồng hồ thực)
+    sim_day_idx: Optional[int] = None             # Tùy chọn ngày mô phỏng 0..K-1 (mặc định None = ngày thực)
 
 
 def _fetch_live_weather_owm_or_openmeteo(lat: float, lon: float) -> Dict[str, Any]:
@@ -406,8 +411,11 @@ def _serialize_solution(
     gps_info: Optional[Dict[str, Any]] = None,
     diff_info: Optional[Dict[str, Any]] = None,
     end_depot: Optional[POI] = None,
+    visited_poi_ids: Optional[set] = None,
+    visiting_poi_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     locked_poi_ids = locked_poi_ids or set()
+    visited_poi_ids = visited_poi_ids or set()
     ret_depot = end_depot if end_depot is not None else inst.depot
     days_out: List[Dict[str, Any]] = []
 
@@ -419,6 +427,14 @@ def _serialize_solution(
             lat = poi.lat if poi else inst.depot.lat
             lon = poi.lon if poi else inst.depot.lon
             waypoints.append((lat, lon))
+            if v.poi_id in visited_poi_ids:
+                v_status = "completed"
+            elif visiting_poi_id is not None and v.poi_id == visiting_poi_id:
+                v_status = "visiting"
+            elif v.poi_id in locked_poi_ids:
+                v_status = "completed"
+            else:
+                v_status = "pending"
             visits_out.append({
                 "poi_id": v.poi_id,
                 "poi_name": v.poi_name,
@@ -438,6 +454,7 @@ def _serialize_solution(
                 "travel_dist_km": round(v.travel_dist_from_prev, 2),
                 "travel_time_min": round(v.travel_time_from_prev, 1),
                 "locked": v.poi_id in locked_poi_ids,
+                "status": v_status,
             })
 
         road_coords: List[List[float]] = []
@@ -947,33 +964,56 @@ def dynamic_update(req: DynamicUpdateRequest):
             detail="Chưa có lịch trình nền. Vui lòng tạo lịch trình (PA3) trước khi cập nhật động (PA5).",
         )
 
-    # 1. Tự động xác định Ngày & Giờ thực tế từ đồng hồ hệ thống (không nhập tay)
+    # 1. Xác định Ngày & Giờ hiện tại (tự động từ đồng hồ hệ thống, hoặc giờ mô phỏng nếu người dùng bật test vỡ kế hoạch)
     now_dt = datetime.now()
     delta_days = (now_dt.date() - inst.config.start_date).days
-    cur_day_idx = max(0, min(inst.config.num_days - 1, delta_days))
-    real_now_min = now_dt.hour * 60.0 + now_dt.minute
-    cur_time = max(inst.config.day_start_min, min(inst.config.day_end_min - 15.0, real_now_min))
+    if req.sim_day_idx is not None:
+        cur_day_idx = max(0, min(inst.config.num_days - 1, int(req.sim_day_idx)))
+    else:
+        cur_day_idx = max(0, min(inst.config.num_days - 1, delta_days))
 
-    # 2. Xác định tọa độ lấy thời tiết live (ưu tiên GPS người dùng, fallback về Depot)
+    real_now_min = now_dt.hour * 60.0 + now_dt.minute
+    if req.sim_time_str:
+        try:
+            parts = req.sim_time_str.strip().split(":")
+            real_now_min = float(int(parts[0]) * 60 + int(parts[1]))
+        except Exception:
+            pass
+    cur_time = max(inst.config.day_start_min, min(inst.config.day_end_min - 10.0, real_now_min))
+
+    # 2. Xác định tọa độ GPS, trạng thái tham quan và ma trận chặng đầu từ GPS thực tế
     q_lat = float(req.gps_lat) if req.gps_lat is not None else inst.depot.lat
     q_lon = float(req.gps_lon) if req.gps_lon is not None else inst.depot.lon
 
+    visited_set = set(req.visited_poi_ids or [])
+    skipped_set = set(req.skipped_poi_ids or [])
+    visiting_id = req.visiting_poi_id
+
+    first_leg_dist: Optional[Dict[int, float]] = None
+    first_leg_time: Optional[Dict[int, float]] = None
     gps_info: Optional[Dict[str, Any]] = None
+
     if req.gps_lat is not None and req.gps_lon is not None:
         nearest_poi = None
         nearest_dist_km = 1e9
+        first_leg_dist = {}
+        first_leg_time = {}
         for p in inst.pois:
             d_km = api_services.haversine_km(q_lat, q_lon, p.lat, p.lon)
+            road_km = round(d_km * 1.28, 3)
+            # Tốc độ đô thị trung bình ~28 km/h + 2 phút chuyển tiếp
+            travel_min = round((road_km / 28.0) * 60.0 + (2.0 if road_km > 0.25 else 0.0), 1)
+            first_leg_dist[p.id] = road_km
+            first_leg_time[p.id] = travel_min
             if d_km < nearest_dist_km:
                 nearest_dist_km = d_km
                 nearest_poi = p
 
         auto_matched = None
-        if nearest_poi is not None and nearest_dist_km <= 0.35:
+        if nearest_poi is not None and nearest_dist_km <= 0.25:
             auto_matched = nearest_poi.name
-            for v in base_sol.days[cur_day_idx].visits:
-                if v.poi_id == nearest_poi.id and cur_time < v.start_time:
-                    cur_time = v.start_time
+            if visiting_id is None and nearest_poi.id not in visited_set and nearest_poi.id not in skipped_set:
+                visiting_id = nearest_poi.id
 
         gps_info = {
             "lat": round(q_lat, 6),
@@ -981,6 +1021,7 @@ def dynamic_update(req: DynamicUpdateRequest):
             "nearest_poi": nearest_poi.name if nearest_poi else None,
             "nearest_dist_m": round(nearest_dist_km * 1000.0, 0) if nearest_poi else None,
             "arrived_at_poi": auto_matched,
+            "visiting_poi_id": visiting_id,
             "effective_time_str": min_to_hhmm(cur_time),
         }
 
@@ -997,7 +1038,13 @@ def dynamic_update(req: DynamicUpdateRequest):
         except Exception:
             pass
 
-    # 4. Chạy Phương án 5 (Warm-Start Dynamic ALS) với thời điểm & thời tiết thực tế vừa tải
+    # 4. Chạy Phương án 5 (Warm-Start Dynamic ALS — hỗ trợ GPS & xử lý vỡ kế hoạch)
+    has_explicit_state = (
+        req.visited_poi_ids is not None
+        or req.visiting_poi_id is not None
+        or req.skipped_poi_ids is not None
+        or (req.gps_lat is not None and req.gps_lon is not None)
+    )
     dyn_sol = algo_dynamic_als.solve(
         instance=inst,
         base_solution=base_sol,
@@ -1012,15 +1059,22 @@ def dynamic_update(req: DynamicUpdateRequest):
         event_feels_c=float(live_weather["feels_like_c"]),
         event_wind_ms=float(live_weather["wind_ms"]),
         time_limit=max(0.8, min(5.0, float(req.time_limit_sec))),
+        visited_poi_ids=visited_set if has_explicit_state else None,
+        visiting_poi_id=visiting_id if has_explicit_state else None,
+        skipped_poi_ids=skipped_set if has_explicit_state else None,
+        first_leg_time=first_leg_time,
+        first_leg_dist=first_leg_dist,
     )
 
-    locked_ids = set()
-    for k in range(cur_day_idx):
-        for v in base_sol.days[k].visits:
-            locked_ids.add(v.poi_id)
-    for v in base_sol.days[cur_day_idx].visits:
-        if v.start_time <= cur_time + 1e-6:
-            locked_ids.add(v.poi_id)
+    drift_report = getattr(dyn_sol, "drift_report", {}) or {}
+    locked_ids = set(drift_report.get("locked_poi_ids", []))
+    if not locked_ids:
+        for k in range(cur_day_idx):
+            for v in base_sol.days[k].visits:
+                locked_ids.add(v.poi_id)
+        for v in base_sol.days[cur_day_idx].visits:
+            if v.poi_id in visited_set or (visiting_id is not None and v.poi_id == visiting_id):
+                locked_ids.add(v.poi_id)
 
     old_ids = {v.poi_id for d in base_sol.days for v in d.visits}
     new_ids = {v.poi_id for d in dyn_sol.days for v in d.visits}
@@ -1038,7 +1092,8 @@ def dynamic_update(req: DynamicUpdateRequest):
         "delta_w": round(dyn_sol.avg_weather - base_sol.avg_weather, 3),
         "is_adverse": is_adverse,
         "live_weather": live_weather,
-        "trigger_mode": "Tự động thời gian thực" if req.auto_trigger else "Người dùng làm mới",
+        "drift_report": drift_report,
+        "trigger_mode": "Tự động thời gian thực" if req.auto_trigger else "Người dùng làm mới / GPS",
         "event_summary": (
             f"{event_label} — Ngày {cur_day_idx + 1} (từ {min_to_hhmm(cur_time)} • {live_weather['source']})"
         ),
@@ -1054,4 +1109,6 @@ def dynamic_update(req: DynamicUpdateRequest):
         gps_info=gps_info,
         diff_info=diff_info,
         end_depot=SESSION_STATE.get("end_depot"),
+        visited_poi_ids=visited_set,
+        visiting_poi_id=visiting_id,
     )

@@ -9,3 +9,5 @@ core/weather_cache.json
 core/poi_ratings_cache.json
 .DS_Store
 Thumbs.db
+
+.vercel

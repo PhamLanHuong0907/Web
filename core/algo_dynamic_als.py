@@ -165,11 +165,12 @@ def _eval_with_locked_prefix(
     resume_time: float,
     algo_name: str = "PA5: Dynamic Warm-Start ALS",
     min_outdoor_w: float = 0.0,
+    first_leg_time: Optional[Dict[int, float]] = None,
+    first_leg_dist: Optional[Dict[int, float]] = None,
 ) -> Solution:
     """
     Đánh giá lời giải khi các ngày trước cur_day_idx và tiền tố cur_fixed_visits đã bị khóa.
-    Nếu min_outdoor_w > 0 (khi có sự cố thời tiết xấu), từ chối xếp POI Outdoor vào khung giờ
-    có W_ik < min_outdoor_w để buộc hệ thống đổi sang Indoor / chuyển sang ngày nắng / về sớm an toàn.
+    Hỗ trợ first_leg_time/first_leg_dist khi du khách đang di chuyển ngoài đường (từ GPS thực tế).
     """
     days: List[DaySchedule] = []
     feasible = True
@@ -186,6 +187,8 @@ def _eval_with_locked_prefix(
                 resume_node=resume_node,
                 resume_time=resume_time,
                 weather_align=False,
+                first_leg_time=first_leg_time,
+                first_leg_dist=first_leg_dist,
             )
             if not ds.feasible:
                 feasible = False
@@ -249,15 +252,22 @@ def solve(
     storm_rain_mm_h: float = 45.0,
     event_feels_c: float = 24.0,
     event_wind_ms: float = 15.0,
+    visited_poi_ids: Optional[Set[int]] = None,
+    visiting_poi_id: Optional[int] = None,
+    skipped_poi_ids: Optional[Set[int]] = None,
+    first_leg_time: Optional[Dict[int, float]] = None,
+    first_leg_dist: Optional[Dict[int, float]] = None,
 ) -> Solution:
     """
-    Giải bài toán bằng Phương án 5: Warm-Start Dynamic ALS.
-    - Khóa các POI đã bắt đầu trước (current_day_idx, current_time_min).
-    - Nếu simulate_storm=True: áp dụng sự kiện thời tiết động vào đúng khung
-      [event_start_min, event_end_min] của ngày event_day_idx.
-    - Tái tối ưu phần lịch trình chưa thực hiện bằng Weather-Triggered Destroy +
-      Inter-Day Weather-Swap (chủ động đổi POI Outdoor dính mưa/nóng sang ngày đẹp và kéo Indoor vào)
-      + Warm-Start ALS.
+    Giải bài toán bằng Phương án 5: Warm-Start Dynamic ALS (mở rộng GPS & Xử lý vỡ kế hoạch).
+    - Khóa các POI đã hoàn thành (completed) và POI đang tham quan (visiting).
+    - Phát hiện và xử lý 3 tình huống lệch tiến độ (Schedule Drift):
+        (1) Overstay (chơi lố giờ rời dự kiến tại POI đang thăm -> đẩy resume_time = current_time_min);
+        (2) Late Arrival (đến muộn / chưa tới POI kế tiếp -> định tuyến từ vị trí GPS thực tế);
+        (3) Early Finish (xong sớm -> tận dụng quỹ thời gian dư).
+    - Khi lệch tiến độ làm hậu tố không còn khả thi, kích hoạt Drift-Triggered Feasibility Repair
+      (loại POI không kịp giờ đóng cửa để dời sang ngày sau hoặc thay bằng POI gần GPS hơn).
+    - Kết hợp Weather-Triggered Destroy + Inter-Day Weather-Swap + Warm-Start ALS.
     """
     t0 = time.perf_counter()
     cfg = instance.config
@@ -271,7 +281,7 @@ def solve(
     if ev_e <= ev_s + 15.0:
         ev_e = min(1440.0, ev_s + 60.0)
 
-    # 1. Lấy nghiệm nền ban đầu (trước khi có thay đổi thời tiết)
+    # 1. Lấy nghiệm nền ban đầu (trước khi có thay đổi thời tiết / lệch tiến độ)
     if base_solution is None or not base_solution.feasible:
         base_solution = algo_alns.solve(instance, time_limit=min(1.5, max(0.5, cfg.time_limit_sec * 0.4)))
 
@@ -289,7 +299,11 @@ def solve(
             wind_ms=event_wind_ms,
         )
 
-    # 3. Khóa tiền tố đã tham quan (Giả định 8, Mục 3.5)
+    # 3. Khóa tiền tố đã tham quan & Phát hiện vỡ kế hoạch (Schedule Drift Detection)
+    explicit_tracking = (visited_poi_ids is not None) or (visiting_poi_id is not None) or (skipped_poi_ids is not None)
+    visited_set: Set[int] = set(visited_poi_ids or set())
+    skipped_set: Set[int] = set(skipped_poi_ids or set())
+
     locked_days: Dict[int, DaySchedule] = {}
     locked_poi_ids: Set[int] = set()
     for k in range(cur_day):
@@ -300,27 +314,119 @@ def solve(
     cur_fixed_visits: List[ScheduledVisit] = []
     suffix_routes: List[List[int]] = [[] for _ in range(num_days)]
 
-    for v in base_solution.days[cur_day].visits:
-        if v.start_time <= current_time_min + 1e-6:
-            cur_fixed_visits.append(copy.deepcopy(v))
-            locked_poi_ids.add(v.poi_id)
-        else:
-            suffix_routes[cur_day].append(v.poi_id)
+    drift_type = "on_track"
+    drift_min = 0.0
+    drift_poi_name: Optional[str] = None
+    planned_visit_map = {v.poi_id: v for v in base_solution.days[cur_day].visits}
 
-    for k in range(cur_day + 1, num_days):
-        suffix_routes[k] = list(base_solution.days[k].route_ids)
+    if explicit_tracking:
+        for v in base_solution.days[cur_day].visits:
+            if v.poi_id in skipped_set:
+                continue
+            if v.poi_id in visited_set:
+                vc = copy.deepcopy(v)
+                # Nếu du khách hoàn thành sớm hơn kế hoạch -> cập nhật giờ rời thực tế để giải phóng thời gian dư
+                if current_time_min < vc.depart_time - 3.0 and current_time_min >= vc.start_time:
+                    drift_type = "early_finish"
+                    drift_min = round(vc.depart_time - current_time_min, 1)
+                    drift_poi_name = vc.poi_name
+                    vc.depart_time = current_time_min
+                    vc.duration = max(1.0, vc.depart_time - vc.start_time)
+                cur_fixed_visits.append(vc)
+                locked_poi_ids.add(vc.poi_id)
+            elif visiting_poi_id is not None and v.poi_id == visiting_poi_id:
+                vc = copy.deepcopy(v)
+                # Kiểm tra Chơi lố giờ (Overstay): giờ hiện tại vượt quá giờ rời dự kiến
+                if current_time_min > vc.depart_time + 1.0:
+                    drift_type = "overstay"
+                    drift_min = round(current_time_min - vc.depart_time, 1)
+                    drift_poi_name = vc.poi_name
+                    vc.depart_time = current_time_min
+                    vc.duration = max(vc.duration, vc.depart_time - vc.start_time)
+                cur_fixed_visits.append(vc)
+                locked_poi_ids.add(vc.poi_id)
+            else:
+                suffix_routes[cur_day].append(v.poi_id)
 
-    if cur_fixed_visits:
-        resume_node = cur_fixed_visits[-1].poi_id
+        # Nếu người dùng đang tham quan một POI nằm ngoài lịch Ngày hiện tại (tự rẽ sang điểm khác)
+        if visiting_poi_id is not None and visiting_poi_id not in locked_poi_ids and visiting_poi_id in work_instance.poi_map:
+            poi_cur = work_instance.poi_map[visiting_poi_id]
+            est_dur = min(poi_cur.min_duration, max(15.0, cfg.day_end_min - current_time_min))
+            w_now = work_instance.weather_model.avg_w(poi_cur.id, cur_day, current_time_min, est_dur)
+            exp_now = work_instance.weather_model.experience_value(poi_cur, cur_day, current_time_min, est_dur)
+            cur_fixed_visits.append(ScheduledVisit(
+                poi_id=poi_cur.id,
+                poi_name=poi_cur.name,
+                environment=poi_cur.environment,
+                arrival_time=current_time_min,
+                wait_time=0.0,
+                start_time=current_time_min,
+                duration=est_dur,
+                depart_time=current_time_min + est_dur,
+                avg_weather=w_now,
+                experience=exp_now,
+                travel_dist_from_prev=0.0,
+                travel_time_from_prev=0.0,
+            ))
+            locked_poi_ids.add(poi_cur.id)
+
+        for k in range(cur_day + 1, num_days):
+            suffix_routes[k] = [
+                pid for pid in base_solution.days[k].route_ids
+                if pid not in locked_poi_ids and pid not in skipped_set
+            ]
+    else:
+        for v in base_solution.days[cur_day].visits:
+            if v.start_time <= current_time_min + 1e-6:
+                cur_fixed_visits.append(copy.deepcopy(v))
+                locked_poi_ids.add(v.poi_id)
+            else:
+                suffix_routes[cur_day].append(v.poi_id)
+
+        for k in range(cur_day + 1, num_days):
+            suffix_routes[k] = list(base_solution.days[k].route_ids)
+
+    # Xác định điểm tiếp nối (resume_node, resume_time) và chế độ định tuyến từ GPS thực tế
+    active_first_leg_time: Optional[Dict[int, float]] = None
+    active_first_leg_dist: Optional[Dict[int, float]] = None
+
+    if visiting_poi_id is not None and cur_fixed_visits and cur_fixed_visits[-1].poi_id == visiting_poi_id:
+        resume_node = visiting_poi_id
         resume_time = max(current_time_min, cur_fixed_visits[-1].depart_time)
     else:
-        resume_node = 0
-        resume_time = max(cfg.day_start_min, current_time_min)
+        resume_node = cur_fixed_visits[-1].poi_id if cur_fixed_visits else 0
+        if explicit_tracking:
+            resume_time = max(cfg.day_start_min, current_time_min)
+            if first_leg_time is not None:
+                active_first_leg_time = first_leg_time
+                active_first_leg_dist = first_leg_dist
+        else:
+            resume_time = (
+                max(current_time_min, cur_fixed_visits[-1].depart_time)
+                if cur_fixed_visits
+                else max(cfg.day_start_min, current_time_min)
+            )
+
+    # Kiểm tra Đến muộn (Late Arrival): chưa đến POI kế tiếp trong khi ETA vượt quá giờ bắt đầu dự kiến
+    if explicit_tracking and drift_type == "on_track" and suffix_routes[cur_day]:
+        next_pid = suffix_routes[cur_day][0]
+        planned_next = planned_visit_map.get(next_pid)
+        if planned_next is not None:
+            if active_first_leg_time is not None and next_pid in active_first_leg_time:
+                eta_next = resume_time + float(active_first_leg_time[next_pid])
+            else:
+                eta_next = resume_time + float(work_instance.time_matrix[resume_node, next_pid])
+            if eta_next > planned_next.start_time + 5.0 or current_time_min >= planned_next.start_time + 1.0:
+                drift_type = "late_arrival"
+                drift_min = round(max(eta_next - planned_next.start_time, current_time_min - planned_next.start_time), 1)
+                drift_poi_name = planned_next.poi_name
 
     # Đánh giá lại lịch trình CŨ dưới điều kiện thời tiết MỚI (chưa áp ngưỡng loại) để đo mức phục hồi
     before_sol = _eval_with_locked_prefix(
         work_instance, suffix_routes, locked_days, cur_day, cur_fixed_visits, resume_node, resume_time,
         min_outdoor_w=0.0,
+        first_leg_time=active_first_leg_time,
+        first_leg_dist=active_first_leg_dist,
     )
 
     # Nếu sự kiện động là thời tiết xấu (mưa dông / nắng nóng / gió mạnh), áp ngưỡng an toàn W >= 0.70 cho POI Outdoor
@@ -331,18 +437,19 @@ def solve(
         return _eval_with_locked_prefix(
             work_instance, suf, locked_days, cur_day, cur_fixed_visits, resume_node, resume_time,
             min_outdoor_w=min_out_w,
+            first_leg_time=active_first_leg_time,
+            first_leg_dist=active_first_leg_dist,
         )
 
     rng = random.Random(cfg.random_seed)
-    all_poi_ids = {p.id for p in work_instance.pois}
+    all_poi_ids = {p.id for p in work_instance.pois if p.id not in skipped_set}
     reopt_budget = min(2.5, max(0.8, float(time_limit if time_limit is not None else cfg.time_limit_sec) * 0.65))
     deadline = time.perf_counter() + reopt_budget
 
-    # 4. Pha ưu tiên: Nếu sự kiện xấu làm POI Outdoor trong lịch cũ vi phạm ngưỡng an toàn W < 0.70,
-    # lập tức gỡ bỏ các POI Outdoor đó khỏi khung giờ bão để tìm phương án Indoor / đổi ngày nắng!
+    # 4a. Weather-Triggered Destroy: gỡ bỏ POI Outdoor vi phạm ngưỡng an toàn W < 0.70
     cur_suf = copy.deepcopy(suffix_routes)
     removed_unsafe: List[str] = []
-    if min_out_w > 0.0:
+    if min_out_w > 0.0 and before_sol.feasible:
         for k in range(cur_day, num_days):
             ds_k = before_sol.days[k]
             offset = len(cur_fixed_visits) if k == cur_day else 0
@@ -353,7 +460,39 @@ def solve(
                     removed_unsafe.append(v.poi_name)
             cur_suf[k] = [pid for pid in cur_suf[k] if pid not in unsafe_ids]
 
+    # 4b. Drift-Triggered Feasibility Repair: nếu vỡ kế hoạch (lố giờ / đến muộn) làm ngày hiện tại
+    # không còn khả thi, chủ động rút bớt POI vi phạm cửa sổ thời gian (để Repair đẩy sang ngày sau hoặc thay thế)
+    dropped_drift_ids: List[int] = []
     cur_eval = _eval(cur_suf)
+    while not cur_eval.feasible and cur_suf[cur_day]:
+        # Chọn POI mà khi bỏ đi giúp lịch khả thi ngay (ưu tiên giữ POI có P_i^0 cao)
+        best_drop_idx = None
+        best_drop_f = -1e18
+        for idx_d, pid_d in enumerate(cur_suf[cur_day]):
+            cand_suf = copy.deepcopy(cur_suf)
+            cand_suf[cur_day].pop(idx_d)
+            ev_d = _eval(cand_suf)
+            if ev_d.feasible and ev_d.f_score > best_drop_f:
+                best_drop_f = ev_d.f_score
+                best_drop_idx = idx_d
+        if best_drop_idx is not None:
+            dropped_drift_ids.append(cur_suf[cur_day].pop(best_drop_idx))
+            cur_eval = _eval(cur_suf)
+            break
+        # Nếu bỏ 1 điểm vẫn chưa đủ khả thi -> ưu tiên loại điểm đã quá giờ đóng cửa hoặc hiệu suất thấp nhất
+        drop_idx = -1
+        for idx_d, pid_d in enumerate(cur_suf[cur_day]):
+            poi_d = work_instance.poi_map[pid_d]
+            if resume_time + poi_d.min_duration > poi_d.close_time + 1e-6:
+                drop_idx = idx_d
+                break
+        if drop_idx == -1:
+            drop_idx = min(
+                range(len(cur_suf[cur_day])),
+                key=lambda ix: work_instance.poi_map[cur_suf[cur_day][ix]].base_score,
+            )
+        dropped_drift_ids.append(cur_suf[cur_day].pop(drop_idx))
+        cur_eval = _eval(cur_suf)
 
     def _inter_day_weather_swap_and_replace(suf: List[List[int]], ev_now: Solution) -> Tuple[List[List[int]], Solution]:
         improved_local = True
@@ -450,8 +589,8 @@ def solve(
             unvis.remove(pid)
         return suf
 
-    # Chạy ngay Repair lấp chỗ trống (ưu tiên Indoor trong khung bão & dời Outdoor sang ngày nắng) + Weather-Swap
-    if removed_unsafe:
+    # Chạy ngay Repair lấp chỗ trống (ưu tiên Indoor trong khung bão & dời POI bị trễ sang ngày sau) + Weather-Swap
+    if removed_unsafe or dropped_drift_ids or drift_type != "on_track":
         cur_suf = _repair_suffix(cur_suf)
         cur_eval = _eval(cur_suf)
     cur_suf, cur_eval = _inter_day_weather_swap_and_replace(cur_suf, cur_eval)
@@ -509,6 +648,31 @@ def solve(
     best_sol.algo_name = "PA5: Dynamic Warm-Start ALS"
     best_sol.runtime_sec = time.perf_counter() - t0
     best_sol.history = history
+
+    # Tổng hợp báo cáo xử lý lệch tiến độ (Schedule Drift) để hiển thị cho người dùng
+    final_future_ids = {
+        v.poi_id for k in range(cur_day + 1, num_days) for v in best_sol.days[k].visits
+    }
+    rescheduled_next = [
+        work_instance.poi_map[pid].name
+        for pid in dropped_drift_ids
+        if pid in final_future_ids and pid in work_instance.poi_map
+    ]
+    dropped_drift_names = [
+        work_instance.poi_map[pid].name
+        for pid in dropped_drift_ids
+        if pid in work_instance.poi_map
+    ]
+    best_sol.drift_report = {
+        "drift_type": drift_type,
+        "drift_min": drift_min,
+        "drift_poi_name": drift_poi_name,
+        "resume_time_str": min_to_hhmm(resume_time),
+        "resume_from_gps": active_first_leg_time is not None,
+        "dropped_infeasible_pois": dropped_drift_names,
+        "rescheduled_to_next_days": rescheduled_next,
+        "locked_poi_ids": sorted(list(locked_poi_ids)),
+    }
 
     delta_z1 = best_sol.z1 - before_sol.z1
     delta_f = best_sol.f_score - before_sol.f_score
