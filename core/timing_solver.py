@@ -28,6 +28,29 @@ def compute_f_score(instance: ProblemInstance, z1: float, z2: float, z3: float) 
     return l1 * (z1 / z1_ref) - l2 * (z2 / z2_ref) - l3 * (z3 / z3_ref)
 
 
+def compute_condition_bonus(instance: ProblemInstance, visits: List[ScheduledVisit], gamma_c: float = 0.50) -> float:
+    """
+    Thành phần điều chỉnh cộng tính theo dạng thời tiết C_{ik} ∈ [0, 1] (nắng đẹp 1.00 > u ám 0.90 > mưa nhẹ 0.78):
+      Delta_F_cond = lambda_1 * gamma_c * sum(V_ik * (C_ik - 1.0)) / Z1_ref
+    - Giữ nguyên hoàn toàn Z1 và W_{ik} theo công thức gốc, đồng thời đảm bảo tính cộng tính theo ngày:
+      sum_k F_day(R_k) == F(x).
+    - Khi trời quang/Indoor (C = 1.0) thì Delta_F_cond = 0; khi Outdoor rơi vào mưa nhẹ/u ám (C < 1.0)
+      thì bị trừ điểm nhẹ tương ứng để PA3/PA5 chủ động ưu tiên khung giờ & ngày nắng đẹp.
+    """
+    if not visits:
+        return 0.0
+    cfg = instance.config
+    l1, _, _ = cfg.normalized_lambdas()
+    z1_ref = max(1e-6, cfg.z1_ref)
+    cond_diff = sum(v.experience * (getattr(v, "avg_condition", 1.0) - 1.0) for v in visits)
+    return l1 * gamma_c * (cond_diff / z1_ref)
+
+
+def compute_day_f_score(instance: ProblemInstance, ds: DaySchedule) -> float:
+    """Hàm mục tiêu của 1 ngày có xét đồng thời (Z1, Z2, Z3) và dạng thời tiết C_{ik}."""
+    return compute_f_score(instance, ds.z1, ds.z2, ds.z3) + compute_condition_bonus(instance, ds.visits)
+
+
 def _compute_max_shift(
     instance: ProblemInstance,
     route_ids: List[int],
@@ -293,7 +316,8 @@ def solve_day_timing(
             if add_d <= 1e-6:
                 continue
             marginal_v = wm.experience_value(poi, day_idx, starts[p] + durations[p], add_d)
-            rate = marginal_v / add_d
+            c_seg = wm.avg_cond(pid, day_idx, starts[p] + durations[p], add_d)
+            rate = (marginal_v * (0.5 + 0.5 * c_seg)) / add_d
             if rate > best_rate + 1e-9:
                 best_rate = rate
                 best_p = p
@@ -332,21 +356,17 @@ def solve_day_timing(
             best_sim = (arrivals, waits, starts, ret_time)
 
             def eval_day_f(st_list, w_list):
-                z1_d = sum(
-                    wm.experience_value(instance.poi_map[route_ids[idx]], day_idx, st_list[idx], durations[idx])
-                    for idx in range(m)
-                )
+                z1_d = 0.0
+                cond_diff = 0.0
+                for idx in range(m):
+                    v_exp = wm.experience_value(instance.poi_map[route_ids[idx]], day_idx, st_list[idx], durations[idx])
+                    c_avg = wm.avg_cond(route_ids[idx], day_idx, st_list[idx], durations[idx])
+                    z1_d += v_exp
+                    cond_diff += v_exp * (c_avg - 1.0)
                 z3_d = sum(w_list)
-                tot_d = sum(durations)
-                cond_pen = (
-                    sum(
-                        (wm.avg_cond(route_ids[idx], day_idx, st_list[idx], durations[idx]) - 1.0) * durations[idx]
-                        for idx in range(m)
-                    )
-                    / max(1.0, tot_d)
-                )
                 l1, _, _ = cfg.normalized_lambdas()
-                return compute_f_score(instance, z1_d, 0.0, z3_d) + 0.05 * l1 * cond_pen
+                z1_ref = max(1e-6, cfg.z1_ref)
+                return compute_f_score(instance, z1_d, 0.0, z3_d) + l1 * 0.50 * (cond_diff / z1_ref)
 
             best_f = eval_day_f(starts, waits)
             shift_step = max(15.0, cfg.dt)
@@ -471,13 +491,7 @@ def evaluate_routes(
         else 1.0
     )
 
-    cond_pen = (
-        sum((v.avg_condition - 1.0) * v.duration for v in all_visits) / total_visit_t
-        if total_visit_t > 1e-6
-        else 0.0
-    )
-    l1, _, _ = instance.config.normalized_lambdas()
-    f_score = (compute_f_score(instance, z1, z2, z3) + 0.05 * l1 * cond_pen) if feasible else -1e9
+    f_score = (compute_f_score(instance, z1, z2, z3) + compute_condition_bonus(instance, all_visits)) if feasible else -1e9
     return Solution(
         algo_name=algo_name,
         days=days,

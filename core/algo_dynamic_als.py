@@ -25,7 +25,7 @@ from models import (
     WeatherRecord,
     min_to_hhmm,
 )
-from timing_solver import compute_f_score, compute_reference_values, solve_day_timing
+from timing_solver import compute_condition_bonus, compute_f_score, compute_reference_values, solve_day_timing
 from spatial_clustering import distance_guided_2opt
 import algo_alns
 
@@ -222,13 +222,7 @@ def _eval_with_locked_prefix(
         if total_visit_t > 1e-6
         else 1.0
     )
-    cond_pen = (
-        sum((getattr(v, "avg_condition", 1.0) - 1.0) * v.duration for v in all_visits) / total_visit_t
-        if total_visit_t > 1e-6
-        else 0.0
-    )
-    l1, _, _ = instance.config.normalized_lambdas()
-    f_score = (compute_f_score(instance, z1, z2, z3) + 0.05 * l1 * cond_pen) if feasible else -1e9
+    f_score = (compute_f_score(instance, z1, z2, z3) + compute_condition_bonus(instance, all_visits)) if feasible else -1e9
     return Solution(
         algo_name=algo_name,
         days=days,

@@ -17,12 +17,12 @@ import time
 from typing import Generator, List, Set, Tuple
 
 from models import ProblemInstance, Solution
-from timing_solver import compute_f_score, compute_reference_values, evaluate_routes, solve_day_timing
+from timing_solver import compute_day_f_score, compute_f_score, compute_reference_values, evaluate_routes, solve_day_timing
 from spatial_clustering import distance_guided_2opt, is_better_f_z2
 
 
 def _day_f(instance: ProblemInstance, ds) -> float:
-    return compute_f_score(instance, ds.z1, ds.z2, ds.z3)
+    return compute_day_f_score(instance, ds)
 
 
 def _roulette_select(weights: List[float], rng: random.Random) -> int:
@@ -49,7 +49,7 @@ def _destroy_worst_weather_efficiency(
     scored = []
     for k, ds in enumerate(sol.days):
         for v in ds.visits:
-            w_eff = v.avg_weather * (0.7 + 0.3 * getattr(v, "avg_condition", 1.0))
+            w_eff = v.avg_weather * getattr(v, "avg_condition", 1.0)
             eff = (v.experience / max(1.0, v.duration)) * (0.4 + 0.6 * w_eff)
             # Thêm nhiễu nhỏ kiểu Shaw/Ropke để tránh lặp vô hạn
             noise = rng.uniform(0.85, 1.15)
@@ -256,7 +256,8 @@ def _repair_weather_first(
                     if gain <= 1e-7:
                         continue
                     v_ins = ds.visits[pos]
-                    sc = gain * max(0.05, v_ins.avg_weather) if poi.environment != "Indoor" else gain
+                    w_c = v_ins.avg_weather * getattr(v_ins, "avg_condition", 1.0)
+                    sc = gain * max(0.05, w_c) if poi.environment != "Indoor" else gain
                     cand_key = (round(sc, 6), -(ds.z2 - base_z2))
                     if cand_key > best_key:
                         best_key = cand_key
@@ -587,7 +588,8 @@ def solve_steps(
                     if gain <= 1e-7:
                         continue
                     v_ins = ds.visits[pos]
-                    sc = gain * max(0.05, v_ins.avg_weather) if poi.environment != "Indoor" else gain
+                    w_c = v_ins.avg_weather * getattr(v_ins, "avg_condition", 1.0)
+                    sc = gain * max(0.05, w_c) if poi.environment != "Indoor" else gain
                     if sc > best_sc:
                         best_sc = sc
                         best_mv = (k, pos)
