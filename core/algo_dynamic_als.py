@@ -388,6 +388,40 @@ def solve(
         for k in range(cur_day + 1, num_days):
             suffix_routes[k] = list(base_solution.days[k].route_ids)
 
+    # Bảo vệ điểm A ĐANG tham quan: nếu điểm A (Outdoor/Mixed) dự kiến ở tới depart_time nhưng
+    # dự báo mới cho thấy sắp có thời tiết xấu trong [current_time_min, depart_time], tự động rút ngắn
+    # giờ rời A về ngay trước lúc thời tiết xấu ập tới để PA5 sớm chuyển sang điểm Indoor/an toàn tiếp theo!
+    active_poi_shortened_note = ""
+    if cur_fixed_visits:
+        active_v = cur_fixed_visits[-1]
+        if (
+            active_v.environment != "Indoor"
+            and active_v.start_time <= current_time_min < active_v.depart_time - 5.0
+        ):
+            wm_cur = work_instance.weather_model
+            bad_t: Optional[float] = None
+            t_probe = current_time_min
+            while t_probe <= active_v.depart_time - 1e-6:
+                wp = wm_cur.point_w(active_v.poi_id, cur_day, t_probe)
+                cp = wm_cur.point_cond(active_v.poi_id, cur_day, t_probe)
+                if wp < 0.75 or cp <= 0.82 or (active_v.avg_weather - wp >= 0.15):
+                    bad_t = t_probe
+                    break
+                t_probe += 15.0
+            if bad_t is not None and bad_t < active_v.depart_time - 5.0:
+                old_dep = active_v.depart_time
+                new_dep = max(current_time_min, bad_t)
+                active_v.depart_time = new_dep
+                active_v.duration = max(10.0, new_dep - active_v.start_time)
+                active_v.avg_weather = wm_cur.avg_w(active_v.poi_id, cur_day, active_v.start_time, active_v.duration)
+                active_v.avg_condition = wm_cur.avg_cond(active_v.poi_id, cur_day, active_v.start_time, active_v.duration)
+                active_v.experience = wm_cur.experience_value(
+                    work_instance.poi_map[active_v.poi_id], cur_day, active_v.start_time, active_v.duration
+                )
+                active_poi_shortened_note = (
+                    f"Rút ngắn {active_v.poi_name} rời sớm {min_to_hhmm(new_dep)} (thay vì {min_to_hhmm(old_dep)}) tránh thời tiết xấu"
+                )
+
     # Xác định điểm tiếp nối (resume_node, resume_time) và chế độ định tuyến từ GPS thực tế
     active_first_leg_time: Optional[Dict[int, float]] = None
     active_first_leg_dist: Optional[Dict[int, float]] = None

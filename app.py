@@ -1042,11 +1042,14 @@ def _detect_future_forecast_degradation(
     cur_day_idx: int,
     cur_time_min: float,
     visited_set: set,
+    visiting_poi_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Quét tất cả các POI chưa đi (phía sau thời điểm hiện tại) ở ngày hiện tại và các ngày kế tiếp.
-    Phát hiện nếu bản dự báo mới nhất từ OpenWeatherMap cho thấy thời tiết chuyển xấu
-    (W_mới < 0.75, hoặc W tụt >= 0.15, hoặc dạng thời tiết C tụt >= 0.15 như nắng -> mưa nhẹ).
+    Quét TẤT CẢ các POI chưa kết thúc — bao gồm:
+      1. Điểm A ĐANG tham quan (start_time <= cur_time_min < depart_time, hoặc poi_id == visiting_poi_id):
+         kiểm tra phần thời gian CÒN LẠI [cur_time_min, depart_time] từng mốc 15p để phát hiện sớm
+         nếu 30p-1 tiếng nữa tại chính điểm A thời tiết chuyển xấu!
+      2. Các điểm phía sau chưa đi ở ngày hiện tại và các ngày kế tiếp (kể cả khi chuyến đi chưa bắt đầu).
     """
     affected: List[Dict[str, Any]] = []
     for ds in base_sol.days:
@@ -1056,26 +1059,54 @@ def _detect_future_forecast_degradation(
         for v in ds.visits:
             if v.poi_id in visited_set:
                 continue
-            if k == cur_day_idx and v.start_time <= cur_time_min + 1e-6:
-                continue
             if v.environment == "Indoor":
+                continue
+
+            is_in_progress = (
+                (visiting_poi_id is not None and v.poi_id == visiting_poi_id and k == cur_day_idx)
+                or (k == cur_day_idx and cur_time_min >= 0.0 and v.start_time <= cur_time_min < v.depart_time - 5.0)
+            )
+            # Bỏ qua điểm đã kết thúc hoàn toàn trong ngày hiện tại
+            if not is_in_progress and k == cur_day_idx and cur_time_min >= 0.0 and v.depart_time <= cur_time_min + 1e-6:
                 continue
 
             w_old = float(v.avg_weather)
             c_old = float(getattr(v, "avg_condition", 1.0))
-            w_new = float(fresh_wm.avg_w(v.poi_id, k, v.start_time, v.duration))
-            c_new = float(fresh_wm.avg_cond(v.poi_id, k, v.start_time, v.duration))
+
+            check_start = max(v.start_time, cur_time_min) if is_in_progress else v.start_time
+            check_dur = max(15.0, v.depart_time - check_start)
+            w_new = float(fresh_wm.avg_w(v.poi_id, k, check_start, check_dur))
+            c_new = float(fresh_wm.avg_cond(v.poi_id, k, check_start, check_dur))
+
+            # Với điểm đang tham quan A, soi thêm từng mốc 15p trong phần thời gian còn lại
+            # để bắt đúng tình huống "đang ở A, 1 tiếng nữa A mới mưa"!
+            bad_at_min: Optional[float] = None
+            min_w_rem = w_new
+            min_c_rem = c_new
+            if is_in_progress:
+                t_probe = check_start
+                while t_probe <= v.depart_time - 1e-6:
+                    wp = float(fresh_wm.point_w(v.poi_id, k, t_probe))
+                    cp = float(fresh_wm.point_cond(v.poi_id, k, t_probe))
+                    if wp < min_w_rem:
+                        min_w_rem = wp
+                    if cp < min_c_rem:
+                        min_c_rem = cp
+                    if bad_at_min is None and (wp < 0.75 or cp <= 0.82 or (w_old - wp >= 0.15)):
+                        bad_at_min = t_probe
+                    t_probe += 15.0
 
             degraded = (
                 (w_new < 0.75 and (w_old - w_new >= 0.08 or w_old >= 0.75))
                 or (w_old - w_new >= 0.15)
                 or (c_old - c_new >= 0.15)
+                or (is_in_progress and bad_at_min is not None and (min_w_rem < 0.75 or (c_old - min_c_rem >= 0.15)))
             )
             if degraded:
-                mid_t = 0.5 * (v.start_time + v.depart_time)
+                probe_t = bad_at_min if bad_at_min is not None else (check_start + 0.5 * check_dur)
                 recs = fresh_wm.records_by_poi_day.get((v.poi_id, k), [])
-                near = min(recs, key=lambda r: abs(r.timestamp_min - mid_t)) if recs else None
-                cond_lbl = fresh_wm.condition_label_at(v.poi_id, k, mid_t)
+                near = min(recs, key=lambda r: abs(r.timestamp_min - probe_t)) if recs else None
+                cond_lbl = fresh_wm.condition_label_at(v.poi_id, k, probe_t)
                 affected.append({
                     "poi_id": v.poi_id,
                     "poi_name": v.poi_name,
@@ -1083,10 +1114,12 @@ def _detect_future_forecast_degradation(
                     "day_number": k + 1,
                     "day_date": ds.day_date.strftime("%d/%m/%Y"),
                     "time_range": f"{min_to_hhmm(v.start_time)}–{min_to_hhmm(v.depart_time)}",
+                    "in_progress": is_in_progress,
+                    "bad_at_str": min_to_hhmm(bad_at_min) if bad_at_min is not None else None,
                     "w_old": round(w_old, 2),
-                    "w_new": round(w_new, 2),
+                    "w_new": round(min(w_new, min_w_rem), 2),
                     "c_old": round(c_old, 2),
-                    "c_new": round(c_new, 2),
+                    "c_new": round(min(c_new, min_c_rem), 2),
                     "new_desc": (near.weather_desc or cond_lbl) if near else cond_lbl,
                     "new_rain_mm_h": round(float(near.rain_mm_h or 0.0), 2) if near else 0.0,
                 })
@@ -1125,54 +1158,46 @@ def check_live_alerts(req: DynamicUpdateRequest):
         except Exception:
             pass
 
-    # Nếu không bật chế độ mô phỏng ngày và chuyến đi chưa bắt đầu (hoặc đã kết thúc),
-    # KHÔNG được ép ngày hiện tại vào Ngày 1 và KHÔNG báo trễ lịch trình!
-    if req.sim_day_idx is None:
-        if delta_days < 0:
-            return {
-                "has_alert": False,
-                "trip_phase": "before",
-                "days_until_start": -delta_days,
-                "weather_changed": False,
-                "weather_event": event_label,
-                "live_weather": live_weather,
-                "gps_mismatch": False,
-                "mismatch_type": None,
-                "mismatch_poi_id": None,
-                "mismatch_poi_name": None,
-                "mismatch_detail": "",
-                "effective_time_str": min_to_hhmm(real_now_min),
-            }
-        if delta_days >= inst.config.num_days:
-            return {
-                "has_alert": False,
-                "trip_phase": "after",
-                "weather_changed": False,
-                "weather_event": event_label,
-                "live_weather": live_weather,
-                "gps_mismatch": False,
-                "mismatch_type": None,
-                "mismatch_poi_id": None,
-                "mismatch_poi_name": None,
-                "mismatch_detail": "",
-                "effective_time_str": min_to_hhmm(real_now_min),
-            }
+    # Nếu chuyến đi đã KẾT THÚC (delta_days >= num_days) -> không cảnh báo.
+    # Nếu chuyến đi CHƯA BẮT ĐẦU (delta_days < 0, VD hôm nay 2/1, đi 5/1->10/1):
+    #   KHÔNG báo trễ GPS, KHÔNG kiểm tra live hôm nay, NHƯNG VẪN cập nhật dự báo mới nhất cho toàn bộ các ngày 5/1->10/1!
+    is_before_trip = req.sim_day_idx is None and delta_days < 0
+    if req.sim_day_idx is None and delta_days >= inst.config.num_days:
+        return {
+            "has_alert": False,
+            "trip_phase": "after",
+            "weather_changed": False,
+            "forecast_changed": False,
+            "affected_future_pois": [],
+            "weather_event": event_label,
+            "live_weather": live_weather,
+            "gps_mismatch": False,
+            "mismatch_type": None,
+            "mismatch_poi_id": None,
+            "mismatch_poi_name": None,
+            "mismatch_detail": "",
+            "effective_time_str": min_to_hhmm(real_now_min),
+        }
 
-    cur_day_idx = max(0, min(inst.config.num_days - 1, int(req.sim_day_idx))) if req.sim_day_idx is not None else delta_days
+    cur_day_idx = 0 if is_before_trip else (
+        max(0, min(inst.config.num_days - 1, int(req.sim_day_idx))) if req.sim_day_idx is not None else delta_days
+    )
+    scan_time_min = -1.0 if is_before_trip else real_now_min
 
     visited_set = set(req.visited_poi_ids or [])
-    visiting_id = req.visiting_poi_id
+    visiting_id = None if is_before_trip else req.visiting_poi_id
     day_visits = base_sol.days[cur_day_idx].visits if cur_day_idx < len(base_sol.days) else []
 
-    # Kiểm tra xem ngày hiện tại có POI Outdoor nào chưa đi sẽ bị ảnh hưởng bởi thời tiết xấu hiện tại không
-    has_outdoor_remaining = any(
+    # Chỉ xét thời tiết live tức thời khi đang trong chuyến đi
+    has_outdoor_remaining = (not is_before_trip) and any(
         v.environment == "Outdoor" and v.poi_id not in visited_set
         for v in day_visits
     )
     weather_changed = bool(is_adverse and has_outdoor_remaining)
 
     # Làm mới dự báo thời tiết theo thời gian thực cho TẤT CẢ các POI từ OpenWeatherMap
-    # để phát hiện trường hợp POI phía sau có dự báo chuyển xấu (VD: 8h báo 11h nắng -> 9h báo 12h mưa)
+    # - Trước chuyến đi (VD 2/1 kiểm tra cho 5/1->10/1): quét tất cả các ngày Ngày 1..K
+    # - Trong chuyến đi (VD 5/1 đang ở điểm A): quét cả phần giờ còn lại của điểm A lẫn các điểm phía sau!
     affected_future_pois: List[Dict[str, Any]] = []
     if web_cfg.OWM_API_KEY:
         try:
@@ -1181,21 +1206,21 @@ def check_live_alerts(req: DynamicUpdateRequest):
             )
             fresh_wm = WeatherModel(inst.pois, inst.config, fresh_recs)
             affected_future_pois = _detect_future_forecast_degradation(
-                inst, base_sol, fresh_wm, cur_day_idx, real_now_min, visited_set
+                inst, base_sol, fresh_wm, cur_day_idx, scan_time_min, visited_set, visiting_poi_id=visiting_id
             )
             SESSION_STATE["pending_fresh_weather"] = (fresh_recs, fresh_src)
         except Exception:
             pass
     forecast_changed = len(affected_future_pois) > 0
 
-    # Kiểm tra GPS chưa khớp với lịch trình (Overstay hoặc Late Arrival)
+    # Kiểm tra GPS chưa khớp với lịch trình (chỉ chạy khi ĐANG trong chuyến đi, không chạy khi before_trip)
     gps_mismatch = False
     mismatch_type = None
     mismatch_poi_id = None
     mismatch_poi_name = None
     mismatch_detail = ""
 
-    if visiting_id is not None:
+    if not is_before_trip and visiting_id is not None:
         v_cur = next((v for v in day_visits if v.poi_id == visiting_id), None)
         if v_cur and real_now_min > v_cur.depart_time + 2.0:
             over_m = int(round(real_now_min - v_cur.depart_time))
@@ -1207,7 +1232,7 @@ def check_live_alerts(req: DynamicUpdateRequest):
                 f"Theo lịch bạn rời {v_cur.poi_name} lúc {min_to_hhmm(v_cur.depart_time)}, "
                 f"hiện tại {min_to_hhmm(real_now_min)} đã lố +{over_m} phút."
             )
-    else:
+    elif not is_before_trip:
         next_v = next((v for v in day_visits if v.poi_id not in visited_set), None)
         if next_v is not None:
             dist_km = api_services.haversine_km(q_lat, q_lon, inst.poi_map[next_v.poi_id].lat, inst.poi_map[next_v.poi_id].lon) if next_v.poi_id in inst.poi_map else 0.0

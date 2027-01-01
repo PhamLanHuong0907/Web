@@ -1150,7 +1150,8 @@ async function checkAndPromptDynamicUpdate(isAuto = false) {
     const futureAlertList = (info.affected_future_pois || [])
       .map(
         (p) =>
-          `<li><strong>${p.poi_name}</strong> (${p.environment} · Ngày ${p.day_number}, ${p.time_range}): ` +
+          `<li><strong>${p.poi_name}</strong> (${p.environment} · Ngày ${p.day_number}, ${p.time_range}` +
+          `${p.in_progress ? ` · <span style="color:#d97706;font-weight:700;">Đang tham quan${p.bad_at_str ? `, xấu lúc ${p.bad_at_str}` : ""}</span>` : ""}): ` +
           `<em>${p.new_desc}</em> (${Number(p.new_rain_mm_h || 0).toFixed(2)} mm/h) · ` +
           `W: <b>${p.w_old} → ${p.w_new}</b>${p.c_new < p.c_old ? `, C: <b>${p.c_old} → ${p.c_new}</b>` : ""}</li>`
       )
