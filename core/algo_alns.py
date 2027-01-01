@@ -385,6 +385,53 @@ def _adaptive_local_search(
     return routes, op, improved
 
 
+def _estimate_initial_temperature(
+    instance: ProblemInstance,
+    cur_sol: Solution,
+    all_poi_ids: set,
+    destroy_ops: list,
+    repair_ops: list,
+    rng: random.Random,
+    p0: float = 0.5,
+    m_samples: int = 12,
+    deadline: float | None = None,
+) -> Tuple[float, str]:
+    """
+    Tính nhiệt độ khởi đầu T0 theo Ben-Ameur (2004):
+      Lấy mẫu tối đa m_samples nghiệm lân cận kém hơn quanh x0, tính độ suy giảm trung bình
+      mean(|F(x') - F(x0)|), rồi đặt T0 = -mean_delta / ln(p0) (p0 = 0.5).
+      Bất biến hoàn toàn với dấu và độ lớn của F0.
+    """
+    fallback_t0 = max(1e-4, -0.05 * max(0.1, abs(cur_sol.f_score)) / math.log(p0))
+    cfg = instance.config
+    n_vis = max(1, cur_sol.visited_count)
+    q_min = max(1, int(math.floor(cfg.alns_destroy_min * n_vis)))
+    q_max = max(q_min, min(10, int(math.ceil(cfg.alns_destroy_max * n_vis))))
+
+    worse_deltas: List[float] = []
+    max_trials = max(m_samples * 2, 16)
+    for _ in range(max_trials):
+        if len(worse_deltas) >= m_samples:
+            break
+        if deadline is not None and time.perf_counter() >= deadline:
+            break
+        d_op = rng.choice(destroy_ops)
+        r_op = rng.choice(repair_ops)
+        q = rng.randint(q_min, q_max)
+        partial = d_op(instance, cur_sol, q, rng)
+        unvisited = all_poi_ids - {pid for r in partial for pid in r}
+        repaired = r_op(instance, partial, unvisited, rng)
+        cand = evaluate_routes(instance, repaired, algo_name="SA_Sample", weather_align=False)
+        if cand.feasible and cand.f_score < cur_sol.f_score - 1e-9:
+            worse_deltas.append(abs(cand.f_score - cur_sol.f_score))
+
+    if worse_deltas:
+        mean_delta = sum(worse_deltas) / len(worse_deltas)
+        t0 = max(1e-4, -mean_delta / math.log(p0))
+        return t0, f"SA=Ben-Ameur(m={len(worse_deltas)}, ΔF⁻={mean_delta:.4f}), T0={t0:.4f}"
+    return fallback_t0, f"SA=Ben-Ameur(fallback), T0={fallback_t0:.4f}"
+
+
 def solve(instance: ProblemInstance, time_limit: float | None = None) -> Solution:
     """Giải bài toán bằng Phương án 3: ALNS + Adaptive Local Search."""
     t0 = time.perf_counter()
@@ -443,8 +490,12 @@ def solve(instance: ProblemInstance, time_limit: float | None = None) -> Solutio
     cooling = max(0.95, min(0.9995, cfg.alns_sa_cooling))
     seg_len = 40
 
-    # Nhiệt độ Simulated Annealing ban đầu
-    temp = max(1e-4, -0.05 * max(0.1, abs(cur_sol.f_score)) / math.log(0.5))
+    # Nhiệt độ Simulated Annealing ban đầu theo Ben-Ameur (2004)
+    sample_deadline = t0 + min(0.20 * max(0.3, limit), 0.5)
+    temp, sa_info = _estimate_initial_temperature(
+        instance, cur_sol, all_poi_ids, destroy_ops, repair_ops, rng,
+        p0=0.5, m_samples=12, deadline=sample_deadline,
+    )
 
     iters = 0
     while time.perf_counter() < deadline:
@@ -667,7 +718,10 @@ def solve_steps(
     sigma1, sigma2, sigma3 = 33.0, 9.0, 3.0
     reaction = max(0.05, min(0.8, cfg.alns_reaction))
     cooling = max(0.95, min(0.9995, cfg.alns_sa_cooling))
-    temp = max(1e-4, -0.05 * max(0.1, abs(cur_sol.f_score)) / math.log(0.5))
+    temp, _ = _estimate_initial_temperature(
+        instance, cur_sol, all_poi_ids, destroy_ops, repair_ops, rng,
+        p0=0.5, m_samples=8, deadline=time.perf_counter() + 0.35,
+    )
 
     for it in range(1, max_iters + 1):
         d_idx = _roulette_select(w_d, rng)
