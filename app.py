@@ -1035,6 +1035,64 @@ def create_plan(req: PlanRequest):
     return _serialize_solution(inst, sol, weather_src, routing_src, end_depot=end_depot)
 
 
+def _detect_future_forecast_degradation(
+    inst: ProblemInstance,
+    base_sol: Solution,
+    fresh_wm: WeatherModel,
+    cur_day_idx: int,
+    cur_time_min: float,
+    visited_set: set,
+) -> List[Dict[str, Any]]:
+    """
+    Quét tất cả các POI chưa đi (phía sau thời điểm hiện tại) ở ngày hiện tại và các ngày kế tiếp.
+    Phát hiện nếu bản dự báo mới nhất từ OpenWeatherMap cho thấy thời tiết chuyển xấu
+    (W_mới < 0.75, hoặc W tụt >= 0.15, hoặc dạng thời tiết C tụt >= 0.15 như nắng -> mưa nhẹ).
+    """
+    affected: List[Dict[str, Any]] = []
+    for ds in base_sol.days:
+        k = ds.day_idx
+        if k < cur_day_idx:
+            continue
+        for v in ds.visits:
+            if v.poi_id in visited_set:
+                continue
+            if k == cur_day_idx and v.start_time <= cur_time_min + 1e-6:
+                continue
+            if v.environment == "Indoor":
+                continue
+
+            w_old = float(v.avg_weather)
+            c_old = float(getattr(v, "avg_condition", 1.0))
+            w_new = float(fresh_wm.avg_w(v.poi_id, k, v.start_time, v.duration))
+            c_new = float(fresh_wm.avg_cond(v.poi_id, k, v.start_time, v.duration))
+
+            degraded = (
+                (w_new < 0.75 and (w_old - w_new >= 0.08 or w_old >= 0.75))
+                or (w_old - w_new >= 0.15)
+                or (c_old - c_new >= 0.15)
+            )
+            if degraded:
+                mid_t = 0.5 * (v.start_time + v.depart_time)
+                recs = fresh_wm.records_by_poi_day.get((v.poi_id, k), [])
+                near = min(recs, key=lambda r: abs(r.timestamp_min - mid_t)) if recs else None
+                cond_lbl = fresh_wm.condition_label_at(v.poi_id, k, mid_t)
+                affected.append({
+                    "poi_id": v.poi_id,
+                    "poi_name": v.poi_name,
+                    "environment": v.environment,
+                    "day_number": k + 1,
+                    "day_date": ds.day_date.strftime("%d/%m/%Y"),
+                    "time_range": f"{min_to_hhmm(v.start_time)}–{min_to_hhmm(v.depart_time)}",
+                    "w_old": round(w_old, 2),
+                    "w_new": round(w_new, 2),
+                    "c_old": round(c_old, 2),
+                    "c_new": round(c_new, 2),
+                    "new_desc": (near.weather_desc or cond_lbl) if near else cond_lbl,
+                    "new_rain_mm_h": round(float(near.rain_mm_h or 0.0), 2) if near else 0.0,
+                })
+    return affected
+
+
 @app.post("/api/check-alerts")
 def check_live_alerts(req: DynamicUpdateRequest):
     """
@@ -1106,12 +1164,29 @@ def check_live_alerts(req: DynamicUpdateRequest):
     visiting_id = req.visiting_poi_id
     day_visits = base_sol.days[cur_day_idx].visits if cur_day_idx < len(base_sol.days) else []
 
-    # Kiểm tra xem ngày hiện tại có POI Outdoor nào chưa đi sẽ bị ảnh hưởng bởi thời tiết xấu không
+    # Kiểm tra xem ngày hiện tại có POI Outdoor nào chưa đi sẽ bị ảnh hưởng bởi thời tiết xấu hiện tại không
     has_outdoor_remaining = any(
         v.environment == "Outdoor" and v.poi_id not in visited_set
         for v in day_visits
     )
     weather_changed = bool(is_adverse and has_outdoor_remaining)
+
+    # Làm mới dự báo thời tiết theo thời gian thực cho TẤT CẢ các POI từ OpenWeatherMap
+    # để phát hiện trường hợp POI phía sau có dự báo chuyển xấu (VD: 8h báo 11h nắng -> 9h báo 12h mưa)
+    affected_future_pois: List[Dict[str, Any]] = []
+    if web_cfg.OWM_API_KEY:
+        try:
+            fresh_recs, fresh_src = api_services.fetch_weather_for_pois(
+                inst.pois, inst.config, web_cfg.OWM_API_KEY, ttl_minutes=0.0, force_refresh=True
+            )
+            fresh_wm = WeatherModel(inst.pois, inst.config, fresh_recs)
+            affected_future_pois = _detect_future_forecast_degradation(
+                inst, base_sol, fresh_wm, cur_day_idx, real_now_min, visited_set
+            )
+            SESSION_STATE["pending_fresh_weather"] = (fresh_recs, fresh_src)
+        except Exception:
+            pass
+    forecast_changed = len(affected_future_pois) > 0
 
     # Kiểm tra GPS chưa khớp với lịch trình (Overstay hoặc Late Arrival)
     gps_mismatch = False
@@ -1150,8 +1225,12 @@ def check_live_alerts(req: DynamicUpdateRequest):
                 )
 
     return {
-        "has_alert": weather_changed or gps_mismatch,
+        "has_alert": weather_changed or gps_mismatch or forecast_changed,
         "weather_changed": weather_changed,
+        "forecast_changed": forecast_changed,
+        "affected_future_pois": affected_future_pois,
+        "forecast_checked_at": _now_vn().strftime("%H:%M:%S %d/%m/%Y"),
+        "forecast_pois_checked": len(inst.pois),
         "weather_event": event_label,
         "live_weather": live_weather,
         "gps_mismatch": gps_mismatch,
@@ -1250,16 +1329,20 @@ def dynamic_update(req: DynamicUpdateRequest):
     live_weather = _fetch_live_weather_owm_or_openmeteo(q_lat, q_lon)
     event_label, is_adverse = _classify_live_weather(live_weather)
 
-    # Làm mới cả dự báo thời tiết cho toàn bộ POI từ OWM nếu có API key
+    # Làm mới toàn bộ dự báo thời tiết cho TẤT CẢ các POI từ OWM (force_refresh=True)
     if web_cfg.OWM_API_KEY:
         try:
-            fresh_recs, fresh_src = api_services.fetch_weather_for_pois(inst.pois, inst.config, web_cfg.OWM_API_KEY)
+            fresh_recs, fresh_src = api_services.fetch_weather_for_pois(
+                inst.pois, inst.config, web_cfg.OWM_API_KEY, ttl_minutes=0.0, force_refresh=True
+            )
             inst.weather_model = WeatherModel(inst.pois, inst.config, fresh_recs)
             SESSION_STATE["weather_source"] = fresh_src
         except Exception:
             pass
 
     # 4. Chạy Phương án 5 (Warm-Start Dynamic ALS — hỗ trợ GPS & xử lý vỡ kế hoạch)
+    # Nếu trời hiện tại tại GPS đang xấu (is_adverse=True), chỉ áp thời tiết live trong cửa sổ 90p gần nhất
+    # để giữ nguyên dự báo mới nhất của OWM cho các khung giờ phía sau (11h, 12h, 15h...).
     has_explicit_state = (
         req.visited_poi_ids is not None
         or req.visiting_poi_id is not None
@@ -1271,10 +1354,10 @@ def dynamic_update(req: DynamicUpdateRequest):
         base_solution=base_sol,
         current_day_idx=cur_day_idx,
         current_time_min=cur_time,
-        simulate_storm=True,
+        simulate_storm=bool(is_adverse),
         event_day_idx=cur_day_idx,
         event_start_min=cur_time,
-        event_end_min=inst.config.day_end_min,
+        event_end_min=min(inst.config.day_end_min, cur_time + 90.0),
         event_type=event_label,
         storm_rain_mm_h=float(live_weather["rain_mm_h"]),
         event_feels_c=float(live_weather["feels_like_c"]),

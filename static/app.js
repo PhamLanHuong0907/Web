@@ -1147,22 +1147,34 @@ async function checkAndPromptDynamicUpdate(isAuto = false) {
     const info = await resp.json();
     if (info.live_weather) renderLiveWeatherCard(info.live_weather);
 
+    const futureAlertList = (info.affected_future_pois || [])
+      .map(
+        (p) =>
+          `<li><strong>${p.poi_name}</strong> (${p.environment} · Ngày ${p.day_number}, ${p.time_range}): ` +
+          `<em>${p.new_desc}</em> (${Number(p.new_rain_mm_h || 0).toFixed(2)} mm/h) · ` +
+          `W: <b>${p.w_old} → ${p.w_new}</b>${p.c_new < p.c_old ? `, C: <b>${p.c_old} → ${p.c_new}</b>` : ""}</li>`
+      )
+      .join("");
+    const futureAlertHtml = futureAlertList
+      ? `<div style="margin-top:8px;"><strong>🌩️ Dự báo các điểm phía sau vừa chuyển xấu:</strong><ul style="margin:4px 0 0 18px;font-size:12.5px;">${futureAlertList}</ul></div>`
+      : "";
+
     if (info.gps_mismatch) {
       const poiName = info.mismatch_poi_name || "điểm sắp tới";
       const weatherNote = info.weather_changed
-        ? `<br/><br/>🌧️ <strong>Đồng thời thời tiết có biến động:</strong> ${info.weather_event} (${info.live_weather.rain_mm_h} mm/h, gió ${info.live_weather.wind_ms} m/s).`
+        ? `<br/><br/>🌧️ <strong>Đồng thời thời tiết hiện tại có biến động:</strong> ${info.weather_event} (${info.live_weather.rain_mm_h} mm/h, gió ${info.live_weather.wind_ms} m/s).`
         : "";
       showDynamicConfirmModal({
         title: "⚠️ Vị trí hiện tại chưa khớp với lịch trình",
         bodyHtml: `
-          <div>${info.mismatch_detail}${weatherNote}</div>
-          <div style="margin-top:10px;"><strong>Bạn có muốn cập nhật lại toàn bộ lịch trình theo vị trí GPS hiện tại không?</strong></div>
+          <div>${info.mismatch_detail}${weatherNote}${futureAlertHtml}</div>
+          <div style="margin-top:10px;"><strong>Bạn có muốn cập nhật lại toàn bộ lịch trình theo vị trí GPS &amp; dự báo mới nhất không?</strong></div>
           <ul style="margin:6px 0 0 18px;font-size:12.5px;color:#475569;">
-            <li><strong>Chọn Có:</strong> PA5 tính lại toàn bộ lịch trình còn lại dựa theo tọa độ GPS và giờ hiện tại.</li>
+            <li><strong>Chọn Có:</strong> PA5 tính lại toàn bộ lịch trình còn lại dựa theo tọa độ GPS và dự báo mới nhất của tất cả POI.</li>
             <li><strong>Chọn Không:</strong> Hiểu là bạn đang tới <b>${poiName}</b> — hệ thống giữ điểm này, cập nhật lại giờ đến, thời lượng lưu trú và tính lại các điểm phía sau.</li>
           </ul>
         `,
-        yesLabel: "✅ Có — Tính lại toàn bộ theo GPS",
+        yesLabel: "✅ Có — Tính lại toàn bộ theo GPS & dự báo mới",
         noLabel: `🚗 Không — Giữ "${poiName}", tính lại giờ & điểm sau`,
         onYes: () => runDynamicPA5(false, "full_gps", null),
         onNo: () => runDynamicPA5(false, "keep_next", info.mismatch_poi_id),
@@ -1170,17 +1182,21 @@ async function checkAndPromptDynamicUpdate(isAuto = false) {
       return;
     }
 
-    if (info.weather_changed) {
+    if (info.forecast_changed || info.weather_changed) {
       const eff = getEffectiveNow();
       const day = state.solution.days[eff.dayIdx];
       const nextV = day ? day.visits.find((v) => !state.visitedPoiIds.has(v.poi_id) && v.poi_id !== state.visitingPoiId) : null;
+      const liveNote = info.weather_changed
+        ? `<div>Thời tiết thực tế tại vị trí hiện tại: <strong>${info.weather_event}</strong> (${info.live_weather.temp_c}°C, mưa ${info.live_weather.rain_mm_h} mm/h, gió ${info.live_weather.wind_ms} m/s).</div>`
+        : `<div>Đã cập nhật dự báo mới nhất cho toàn bộ <strong>${info.forecast_pois_checked || state.pois.length} POI</strong> lúc ${info.forecast_checked_at || ""}.</div>`;
       showDynamicConfirmModal({
-        title: "🌧️ Thời tiết có sự thay đổi",
+        title: info.forecast_changed ? "🌩️ Dự báo thời tiết điểm phía sau chuyển xấu" : "🌧️ Thời tiết có sự thay đổi",
         bodyHtml: `
-          <div>Thời tiết thực tế tại vị trí của bạn đang là <strong>${info.weather_event}</strong> (${info.live_weather.temp_c}°C, mưa ${info.live_weather.rain_mm_h} mm/h, gió ${info.live_weather.wind_ms} m/s).</div>
-          <div style="margin-top:10px;"><strong>Bạn có muốn PA5 cập nhật lại lịch trình để tránh thời tiết xấu không?</strong></div>
+          ${liveNote}
+          ${futureAlertHtml}
+          <div style="margin-top:10px;"><strong>Bạn có muốn PA5 cập nhật lại lịch trình ưu tiên hợp lý hơn theo dự báo mới không?</strong></div>
         `,
-        yesLabel: "✅ Có — Cập nhật toàn bộ phần còn lại (PA5)",
+        yesLabel: "✅ Có — Cập nhật lại lịch trình (PA5)",
         noLabel: nextV ? `🚗 Không — Giữ "${nextV.poi_name}", chỉ tính lại phía sau` : null,
         onYes: () => runDynamicPA5(false, "full_gps", null),
         onNo: nextV ? () => runDynamicPA5(false, "keep_next", nextV.poi_id) : null,
@@ -1399,13 +1415,14 @@ function setupAutoSyncTimer() {
     showToast("Đã tắt chế độ tự động đồng bộ thời tiết.");
     return;
   }
-  const ms = parseInt($("sel-auto-interval").value, 10) || 300000;
+  const mins = Math.max(1, Math.min(120, parseInt($("inp-auto-interval-min")?.value, 10) || 5));
+  const ms = mins * 60000;
   state.autoSyncTimer = setInterval(() => {
     if (state.solution) {
       checkAndPromptDynamicUpdate(true);
     }
   }, ms);
-  showToast(`Đã bật tự động kiểm tra thời tiết & cập nhật PA5 mỗi ${Math.round(ms / 60000)} phút!`);
+  showToast(`Đã bật tự động kiểm tra GPS & dự báo tất cả POI mỗi ${mins} phút!`);
 }
 
 // =============================================================================
@@ -1676,9 +1693,12 @@ function bindEvents() {
   $("btn-plan-main").addEventListener("click", runPlanPA3);
   $("btn-dynamic-update").addEventListener("click", () => checkAndPromptDynamicUpdate(false));
   $("chk-auto-sync").addEventListener("change", setupAutoSyncTimer);
-  $("sel-auto-interval").addEventListener("change", () => {
-    if ($("chk-auto-sync").checked) setupAutoSyncTimer();
-  });
+  const inpAutoMin = $("inp-auto-interval-min");
+  if (inpAutoMin) {
+    inpAutoMin.addEventListener("change", () => {
+      if ($("chk-auto-sync").checked) setupAutoSyncTimer();
+    });
+  }
   if ($("chk-sim-time")) {
     $("chk-sim-time").addEventListener("change", () => {
       $("sim-time-box").classList.toggle("hidden", !$("chk-sim-time").checked);

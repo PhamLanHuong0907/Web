@@ -202,16 +202,14 @@
           </div>
           <label class="checkbox-row" style="margin-top:10px;">
             <input id="chk-auto-sync" type="checkbox" />
-            <span>Tự động đồng bộ GPS, thời tiết &amp; cập nhật PA5</span>
+            <span>Tự động đồng bộ GPS &amp; dự báo tất cả POI (PA5)</span>
           </label>
           <div class="field" style="margin-top:6px;">
-            <label>Chu kỳ tự động kiểm tra</label>
-            <select id="sel-auto-interval" class="input-select full-width">
-              <option value="60000">Mỗi 1 phút (demo nhanh)</option>
-              <option value="300000" selected>Mỗi 5 phút (khuyến nghị)</option>
-              <option value="600000">Mỗi 10 phút</option>
-              <option value="900000">Mỗi 15 phút</option>
-            </select>
+            <label>Chu kỳ kiểm tra định kỳ (a phút / lần)</label>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input id="inp-auto-interval-min" type="number" min="1" max="120" step="1" value="5" style="width:80px;" />
+              <span class="muted-sm">phút / lần (tải lại dự báo tất cả POI &amp; GPS)</span>
+            </div>
           </div>
         </div>
 

@@ -693,6 +693,8 @@ def fetch_weather_for_pois(
     config: TripConfig,
     owm_api_key: str,
     cache_path: str = WEATHER_CACHE_PATH,
+    ttl_minutes: float = 15.0,
+    force_refresh: bool = False,
 ) -> Tuple[Dict[Tuple[int, int], List[WeatherRecord]], str]:
     """
     Lấy dữ liệu thời tiết tự động phân luồng theo ngày + lưu cache JSON (weather_cache.json):
@@ -744,15 +746,24 @@ def fetch_weather_for_pois(
                 w_cache[ckey] = _records_to_dicts(recs)
                 cache_dirty = True
 
-        # --- 2. Xử lý các ngày HIỆN TẠI / TƯƠNG LAI bằng OpenWeatherMap (có cache theo ngày tải) ---
+        # --- 2. Xử lý các ngày HIỆN TẠI / TƯƠNG LAI bằng OpenWeatherMap (có TTL làm mới theo thời gian thực) ---
         if future_dates and key:
+            import time as _time
+            now_ts = _time.time()
+            ttl_sec = max(60.0, float(ttl_minutes) * 60.0)
             missing_future: List[date] = []
             for d in future_dates:
                 ckey = f"owm|{glat:.2f}|{glon:.2f}|{d.isoformat()}|{today_iso}"
-                if ckey in w_cache:
-                    grid_day_recs[d] = _dicts_to_records(w_cache[ckey])
-                    cache_hits += len(g_pois)
-                else:
+                cached_entry = w_cache.get(ckey)
+                is_fresh = False
+                if not force_refresh and cached_entry is not None:
+                    if isinstance(cached_entry, dict) and "records" in cached_entry:
+                        fetched_at = float(cached_entry.get("fetched_at", 0.0))
+                        if (now_ts - fetched_at) <= ttl_sec:
+                            grid_day_recs[d] = _dicts_to_records(cached_entry["records"])
+                            cache_hits += len(g_pois)
+                            is_fresh = True
+                if not is_fresh:
                     missing_future.append(d)
 
             if missing_future:
@@ -809,7 +820,10 @@ def fetch_weather_for_pois(
                         if d in by_date and by_date[d]:
                             grid_day_recs[d] = by_date[d]
                             ckey = f"owm|{glat:.2f}|{glon:.2f}|{d.isoformat()}|{today_iso}"
-                            w_cache[ckey] = _records_to_dicts(by_date[d])
+                            w_cache[ckey] = {
+                                "fetched_at": now_ts,
+                                "records": _records_to_dicts(by_date[d]),
+                            }
                             cache_dirty = True
                 except Exception:
                     pass
